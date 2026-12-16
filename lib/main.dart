@@ -517,7 +517,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   var host = '__HOST__';
   var sent = 0;
   function report(msg){
-    try { if (sent++ < 14) (new Image()).src = 'http://' + host + ':8766/d?m=' + encodeURIComponent(msg); } catch(e){}
+    try { if (sent++ < 60) (new Image()).src = 'http://' + host + ':8766/d?m=' + encodeURIComponent(msg); } catch(e){}
   }
   function cls(el){ if(!el) return 'null'; var c = el.className; if (c && c.baseVal !== undefined) c = c.baseVal; return el.tagName + '.' + (c || ''); }
   window.__rcTouchSent = 0;
@@ -527,7 +527,20 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       try {
         if (d && (d instanceof ArrayBuffer || ArrayBuffer.isView(d))) {
           var u8 = d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-          if (u8.length > 0 && u8[0] === 2) window.__rcTouchSent++;
+          if (u8.length >= 29 && u8[0] === 2) {
+            var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+            var act = u8[1], px = dv.getUint32(10), py = dv.getUint32(14),
+                pw = dv.getUint16(18), ph = dv.getUint16(20), pp = dv.getUint16(22), pb = dv.getUint32(24);
+            window.__rcTouchSent++;
+            if (window.__rcTouchSent <= 10) {
+              report('MSG a=' + act + ' x=' + px + ' y=' + py + ' w=' + pw + ' h=' + ph + ' p=' + pp + ' b=' + pb +
+                     ' ws=' + String(this.url || '').slice(-30));
+            }
+            if (pp === 0 && act !== 1) {
+              dv.setUint16(22, 0xffff);
+              report('PATCH p0 a=' + act);
+            }
+          }
         }
       } catch(e){}
       return _send.apply(this, arguments);
@@ -553,7 +566,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         var p0 = e.touches.length ? e.touches[0] : e.changedTouches[0];
         report('OK ' + e.type + ' xy=' + Math.round(p0.clientX) + ',' + Math.round(p0.clientY) +
                ' target=' + cls(t) + ' under=' + cls(document.elementFromPoint(Math.round(p0.clientX), Math.round(p0.clientY))) +
-               ' sent=' + window.__rcTouchSent);
+               ' force=' + p0.force + ' sent=' + window.__rcTouchSent);
       }
       return;
     }
