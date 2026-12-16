@@ -628,6 +628,22 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
   }
 
+  /// 把系统返回（全屏下从侧边滑动）转发为远控设备的返回键：点 ws-scrcpy 工具栏的 Back 按钮
+  Future<bool> _sendRemoteBack() async {
+    if (_isList) return false;
+    try {
+      final raw = await _controller.runJavaScriptReturningResult(
+          "(()=>{const b=document.querySelector('button.control-button[title=\"Back\"]');"
+          " if(!b) return false;"
+          " b.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));"
+          " b.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));"
+          " return true;})()");
+      return raw.toString().replaceAll('"', '').trim() == 'true';
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _openMenu() async {
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -636,6 +652,11 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            ListTile(
+              leading: const Icon(Icons.arrow_back),
+              title: const Text('远程返回键'),
+              onTap: () => Navigator.pop(ctx, 'back'),
+            ),
             ListTile(
               leading: const Icon(Icons.refresh),
               title: const Text('重新加载'),
@@ -672,6 +693,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case 'back':
+        _sendRemoteBack();
       case 'reload':
         _isList ? _loadList() : _start();
       case 'list':
@@ -744,13 +767,15 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return PopScope(
       canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
+      onPopInvokedWithResult: (didPop, _) async {
         if (didPop) return;
         if (_isList) {
           _loadStream();
-        } else {
-          _openMenu();
+          return;
         }
+        // 全屏时从侧边滑动（系统返回手势）映射为远控设备的返回键
+        final sent = await _sendRemoteBack();
+        if (!sent && mounted) _openMenu();
       },
       child: Scaffold(
         backgroundColor: Colors.black,
