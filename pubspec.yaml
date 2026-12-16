@@ -1,0 +1,24 @@
+name: remote_control
+description: "手机端远控客户端：通过网页串流控制本机安卓模拟器/设备。"
+publish_to: 'none'
+version: 1.1.0+2
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  webview_flutter: ^4.14.1
+  webview_flutter_android: ^4.14.1
+  path_provider: ^2.1.6
+  package_info_plus: ^10.2.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

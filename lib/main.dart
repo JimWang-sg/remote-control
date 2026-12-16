@@ -1,0 +1,967 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
+
+const kGithubRepo = 'JimWang-sg/remote-control';
+const kGithubUrl = 'https://github.com/JimWang-sg/remote-control';
+
+const _players = <String, String>{
+  'webcodecs': 'WebCodecs（推荐，新系统）',
+  'mse': 'H264 Converter（兼容旧 WebView）',
+  'broadway': 'Broadway.js（纯 JS 解码，最慢）',
+  'tinyh264': 'Tiny H264（小体积）',
+};
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  runApp(const RemoteApp());
+}
+
+class AppConfig {
+  String host;
+  String port;
+  String user;
+  String pass;
+  String udid;
+  String player;
+
+  AppConfig({
+    this.host = '192.168.0.181',
+    this.port = '8088',
+    this.user = 'ch',
+    this.pass = '',
+    this.udid = 'emulator-5554',
+    this.player = 'webcodecs',
+  });
+
+  String get baseUrl => 'http://$host:$port';
+
+  String streamUrl([String? playerOverride]) =>
+      '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
+      '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
+      '&ws=${Uri.encodeComponent('ws://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
+      '&fitToScreen=false';
+
+  Map<String, dynamic> toJson() => {
+        'host': host,
+        'port': port,
+        'user': user,
+        'pass': pass,
+        'udid': udid,
+        'player': player,
+      };
+
+  factory AppConfig.fromJson(Map<String, dynamic> j) => AppConfig(
+        host: (j['host'] ?? '192.168.0.181').toString(),
+        port: (j['port'] ?? '8088').toString(),
+        user: (j['user'] ?? 'ch').toString(),
+        pass: (j['pass'] ?? '').toString(),
+        udid: (j['udid'] ?? 'emulator-5554').toString(),
+        player: (j['player'] ?? 'webcodecs').toString(),
+      );
+}
+
+class ConfigStore {
+  static Future<File> _file() async {
+    final dir = await getApplicationSupportDirectory();
+    await dir.create(recursive: true);
+    return File('${dir.path}/config.json');
+  }
+
+  static Future<AppConfig?> load() async {
+    try {
+      final f = await _file();
+      if (!await f.exists()) return null;
+      final j = jsonDecode(await f.readAsString());
+      if (j is Map) return AppConfig.fromJson(Map<String, dynamic>.from(j));
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> save(AppConfig c) async {
+    try {
+      final f = await _file();
+      await f.writeAsString(jsonEncode(c.toJson()));
+    } catch (_) {}
+  }
+}
+
+class RemoteApp extends StatelessWidget {
+  const RemoteApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '远控',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.dark,
+        colorSchemeSeed: const Color(0xFF4F8EF7),
+      ),
+      home: const RootPage(),
+    );
+  }
+}
+
+class RootPage extends StatefulWidget {
+  const RootPage({super.key});
+
+  @override
+  State<RootPage> createState() => _RootPageState();
+}
+
+class _RootPageState extends State<RootPage> {
+  AppConfig? _cfg;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    ConfigStore.load().then((c) {
+      if (!mounted) return;
+      setState(() {
+        _cfg = c;
+        _loading = false;
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final cfg = _cfg;
+    if (cfg == null) {
+      return SetupPage(
+        initial: AppConfig(),
+        firstRun: true,
+        onSaved: (c) async {
+          await ConfigStore.save(c);
+          if (!mounted) return;
+          setState(() => _cfg = c);
+        },
+      );
+    }
+    return ViewerPage(
+      config: cfg,
+      onConfigChanged: (c) async {
+        await ConfigStore.save(c);
+        if (!mounted) return;
+        setState(() => _cfg = c);
+      },
+    );
+  }
+}
+
+class SetupPage extends StatefulWidget {
+  const SetupPage({
+    super.key,
+    required this.initial,
+    required this.onSaved,
+    this.firstRun = false,
+  });
+
+  final AppConfig initial;
+  final Future<void> Function(AppConfig) onSaved;
+  final bool firstRun;
+
+  @override
+  State<SetupPage> createState() => _SetupPageState();
+}
+
+class _SetupPageState extends State<SetupPage> {
+  late final TextEditingController _host;
+  late final TextEditingController _port;
+  late final TextEditingController _user;
+  late final TextEditingController _pass;
+  late final TextEditingController _udid;
+  late String _player;
+  String? _testResult;
+  bool _testing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _host = TextEditingController(text: widget.initial.host);
+    _port = TextEditingController(text: widget.initial.port);
+    _user = TextEditingController(text: widget.initial.user);
+    _pass = TextEditingController(text: widget.initial.pass);
+    _udid = TextEditingController(text: widget.initial.udid);
+    _player = _players.containsKey(widget.initial.player)
+        ? widget.initial.player
+        : 'webcodecs';
+  }
+
+  @override
+  void dispose() {
+    _host.dispose();
+    _port.dispose();
+    _user.dispose();
+    _pass.dispose();
+    _udid.dispose();
+    super.dispose();
+  }
+
+  AppConfig _buildConfig() => AppConfig(
+        host: _host.text.trim(),
+        port: _port.text.trim().isEmpty ? '8088' : _port.text.trim(),
+        user: _user.text.trim(),
+        pass: _pass.text,
+        udid: _udid.text.trim(),
+        player: _player,
+      );
+
+  Future<void> _test() async {
+    setState(() {
+      _testing = true;
+      _testResult = null;
+    });
+    final c = _buildConfig();
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final req = await client.getUrl(Uri.parse('${c.baseUrl}/'));
+      req.headers.set(
+        'Authorization',
+        'Basic ${base64Encode(utf8.encode('${c.user}:${c.pass}'))}',
+      );
+      final resp = await req.close();
+      await resp.drain<void>();
+      if (!mounted) return;
+      setState(() {
+        _testResult = resp.statusCode == 200
+            ? '连接成功（HTTP 200）'
+            : '已连通，但返回 HTTP ${resp.statusCode}（账号或密码可能不对）';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _testResult = '连接失败：$e');
+    } finally {
+      client.close(force: true);
+      if (mounted) setState(() => _testing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.firstRun ? '远控 · 首次配置' : '设置'),
+        automaticallyImplyLeading: !widget.firstRun,
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          const Text(
+            '填写网页远控服务的地址（本机 ws-scrcpy + nginx 地址）',
+            style: TextStyle(color: Colors.white60, fontSize: 13),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _host,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: '服务器地址',
+              hintText: '192.168.0.181',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _port,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: '端口',
+              hintText: '8088',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _user,
+            decoration: const InputDecoration(
+              labelText: '用户名',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _pass,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: '密码',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _udid,
+            decoration: const InputDecoration(
+              labelText: '设备 UDID',
+              hintText: 'emulator-5554',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<String>(
+            initialValue: _player,
+            decoration: const InputDecoration(
+              labelText: '播放器（解码方式）',
+              border: OutlineInputBorder(),
+            ),
+            items: _players.entries
+                .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
+                .toList(),
+            onChanged: (v) {
+              if (v != null) setState(() => _player = v);
+            },
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              OutlinedButton.icon(
+                onPressed: _testing ? null : _test,
+                icon: const Icon(Icons.wifi_tethering, size: 18),
+                label: Text(_testing ? '测试中…' : '测试连接'),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: () async {
+                    await widget.onSaved(_buildConfig());
+                    if (!widget.firstRun && context.mounted) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                  icon: const Icon(Icons.link, size: 18),
+                  label: const Text('保存并连接'),
+                ),
+              ),
+            ],
+          ),
+          if (_testResult != null) ...[
+            const SizedBox(height: 12),
+            Text(_testResult!, style: const TextStyle(fontSize: 13)),
+          ],
+          const SizedBox(height: 24),
+          const Text(
+            '提示：设备列表里有模拟器和已连接的真机，UDID 可在网页设备列表里查看。',
+            style: TextStyle(color: Colors.white38, fontSize: 12),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ViewerPage extends StatefulWidget {
+  const ViewerPage(
+      {super.key, required this.config, required this.onConfigChanged});
+
+  final AppConfig config;
+  final Future<void> Function(AppConfig) onConfigChanged;
+
+  @override
+  State<ViewerPage> createState() => _ViewerPageState();
+}
+
+class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
+  late AppConfig _cfg;
+  late WebViewController _controller;
+  bool _loading = true;
+  String? _error;
+  bool _isList = false;
+  bool _bootstrapping = false;
+  AppLifecycleState? _lastLifecycle;
+  Timer? _watchdog;
+
+  // 画质：1080 宽上限 + 6 Mbps + 30fps（ws-scrcpy 默认只有 480px/0.5Mbps，放大后会糊）
+  static const _videoSettings =
+      '{"bitrate":6000000,"maxFps":30,"iFrameInterval":10,"bounds":{"width":1080,"height":2400}}';
+
+  @override
+  void initState() {
+    super.initState();
+    AndroidWebViewController.enableDebugging(true);
+    WidgetsBinding.instance.addObserver(this);
+    _cfg = AppConfig.fromJson(widget.config.toJson());
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(const Color(0xFF000000))
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onPageStarted: (_) {
+            if (mounted) {
+              setState(() {
+                _loading = true;
+                _error = null;
+              });
+            }
+          },
+          onPageFinished: (url) {
+            if (!mounted) return;
+            setState(() => _loading = false);
+            if (_bootstrapping) _injectAndOpenStream();
+          },
+          onWebResourceError: (e) {
+            if (e.isForMainFrame == true && mounted) {
+              setState(() {
+                _loading = false;
+                _error = '加载失败（${e.errorCode}）：${e.description}';
+              });
+            }
+          },
+          onHttpAuthRequest: (request) {
+            request.onProceed(WebViewCredential(
+              user: _cfg.user,
+              password: _cfg.pass,
+            ));
+          },
+        ),
+      );
+    final platform = _controller.platform;
+    if (platform is AndroidWebViewController) {
+      platform.setMediaPlaybackRequiresUserGesture(false);
+    }
+    _start();
+  }
+
+  @override
+  void dispose() {
+    _watchdog?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final prev = _lastLifecycle;
+    _lastLifecycle = state;
+    // 息屏/切后台再回来时 WebView 里的解码器多半已停，重走一遍流程
+    if (state == AppLifecycleState.resumed &&
+        prev != null &&
+        prev != AppLifecycleState.resumed &&
+        !_isList) {
+      _start();
+    }
+  }
+
+  /// 先打开站点首页（同源）把画质设置写进 localStorage，再进入串流页
+  void _start() {
+    _isList = false;
+    _bootstrapping = true;
+    _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
+  }
+
+  Future<void> _injectAndOpenStream() async {
+    _bootstrapping = false;
+    try {
+      // 先看 WebView 能不能真的解 H.264（有的 WebView 有 VideoDecoder 但 isConfigSupported 返回 false）
+      await _controller.runJavaScriptReturningResult(
+          "window.__vd='';"
+          "(function(){"
+          " if(typeof VideoDecoder!=='function'||typeof VideoDecoder.isConfigSupported!=='function'){window.__vd='mse';return;}"
+          " VideoDecoder.isConfigSupported({codec:'avc1.42E01E'})"
+          "  .then(function(s){window.__vd=(s&&s.supported)?'webcodecs':'mse';})"
+          "  .catch(function(){window.__vd='mse';});"
+          "})()");
+      await Future.delayed(const Duration(milliseconds: 400));
+      final raw = await _controller.runJavaScriptReturningResult("window.__vd||''");
+      final pick = raw.toString().replaceAll('"', '').trim();
+      if (pick == 'mse' && _cfg.player == 'webcodecs') {
+        _cfg.player = 'mse';
+        await widget.onConfigChanged(_cfg);
+      }
+    } catch (_) {}
+    try {
+      final js = "(() => {"
+          " const dpr = window.devicePixelRatio || 3;"
+          " const cb = document.querySelector('.control-buttons-list');"
+          " const cw = cb ? cb.clientWidth : 52;"
+          " const w = Math.floor((innerWidth - cw) * dpr / 8) * 8;"
+          " const h = Math.floor(innerHeight * dpr / 8) * 8;"
+          " const s = JSON.stringify({bitrate: 6000000, maxFps: 30, iFrameInterval: 10, bounds: {width: w, height: h}});"
+          " const u = '${_cfg.udid}';"
+          " ['WebCodecsPlayer','MseDecoder','BroadwayDecoder','Tinyh264Decoder']"
+          " .forEach(p => localStorage.setItem(p + ':' + u + ':' + innerWidth + 'x' + innerHeight, s));"
+          " return w + 'x' + h; })()";
+      await _controller.runJavaScriptReturningResult(js);
+    } catch (_) {}
+    // WebCodecs 在部分手机 WebView 上能出画面但收不到触摸事件，统一用 MSE（H264 Converter）
+    if (_cfg.player == 'webcodecs') {
+      _cfg.player = 'mse';
+      await widget.onConfigChanged(_cfg);
+    }
+    if (mounted) _loadStream();
+  }
+
+  void _loadStream([String? player]) {
+    _isList = false;
+    if (player != null) _cfg.player = player;
+    _controller.loadRequest(Uri.parse(_cfg.streamUrl()));
+    _watchdog?.cancel();
+    _watchdog = Timer(const Duration(seconds: 12), _checkStreamHealth);
+  }
+
+  /// 12 秒还没出画面就自动换个播放器再试（webcodecs 解不了 H.264 的机型常见）
+  Future<void> _checkStreamHealth() async {
+    if (!mounted) return;
+    try {
+      final raw = await _controller.runJavaScriptReturningResult(
+          "(()=>{const v=document.querySelector('video');"
+          " if(v) return (v.videoWidth>0)?'ok':'novideo';"
+          " const c=document.querySelector('canvas.video-layer');"
+          " return (c && c.width>0)?'ok':'novideo';})()");
+      final st = raw.toString().replaceAll('"', '').trim();
+      if (st == 'novideo' && _cfg.player == 'webcodecs') {
+        _cfg.player = 'mse';
+        await widget.onConfigChanged(_cfg);
+        if (mounted) _loadStream();
+      }
+    } catch (_) {}
+  }
+
+  void _loadList() {
+    _isList = true;
+    _bootstrapping = false;
+    _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
+  }
+
+  Future<void> _openMenu() async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.refresh),
+              title: const Text('重新加载'),
+              onTap: () => Navigator.pop(ctx, 'reload'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.devices),
+              title: Text(_isList ? '返回串流画面' : '设备列表'),
+              onTap: () => Navigator.pop(ctx, 'list'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam),
+              title: const Text('切换播放器'),
+              onTap: () => Navigator.pop(ctx, 'player'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.settings),
+              title: const Text('设置'),
+              onTap: () => Navigator.pop(ctx, 'settings'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.info_outline),
+              title: const Text('关于'),
+              onTap: () => Navigator.pop(ctx, 'about'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.exit_to_app),
+              title: const Text('退出'),
+              onTap: () => Navigator.pop(ctx, 'exit'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'reload':
+        _isList ? _loadList() : _start();
+      case 'list':
+        if (_isList) {
+          _loadStream();
+        } else {
+          _loadList();
+        }
+      case 'player':
+        _choosePlayer();
+      case 'settings':
+        _openSettings();
+      case 'about':
+        Navigator.of(context).push(
+          MaterialPageRoute(builder: (_) => const AboutPage()),
+        );
+      case 'exit':
+        SystemNavigator.pop();
+    }
+  }
+
+  Future<void> _choosePlayer() async {
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('选择播放器'),
+        children: _players.entries
+            .map((e) => SimpleDialogOption(
+                  onPressed: () => Navigator.pop(ctx, e.key),
+                  child: Row(
+                    children: [
+                      Icon(
+                        e.key == _cfg.player
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(e.value)),
+                    ],
+                  ),
+                ))
+            .toList(),
+      ),
+    );
+    if (picked == null || picked == _cfg.player) return;
+    setState(() => _cfg.player = picked);
+    await widget.onConfigChanged(_cfg);
+    _start();
+  }
+
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => SetupPage(
+          initial: _cfg,
+          onSaved: (c) async {
+            _cfg = c;
+            await widget.onConfigChanged(c);
+          },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {});
+    _start();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_isList) {
+          _loadStream();
+        } else {
+          _openMenu();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            WebViewWidget(controller: _controller),
+            if (_loading && _error == null)
+              const Center(
+                child: SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+              ),
+            if (_error != null)
+              Container(
+                color: Colors.black87,
+                alignment: Alignment.center,
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.error_outline,
+                        size: 42, color: Colors.white54),
+                    const SizedBox(height: 12),
+                    Text(_error!, textAlign: TextAlign.center),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        FilledButton(
+                          onPressed: () => _isList ? _loadList() : _start(),
+                          child: const Text('重试'),
+                        ),
+                        const SizedBox(width: 12),
+                        OutlinedButton(
+                          onPressed: _openSettings,
+                          child: const Text('设置'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            Positioned(
+              top: 4,
+              right: 4,
+              child: Opacity(
+                opacity: 0.55,
+                child: GestureDetector(
+                  onTap: _openMenu,
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: const BoxDecoration(
+                      color: Colors.black54,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.menu,
+                        size: 19, color: Colors.white70),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 关于页面：显示版本号，并从 GitHub Releases 检查/下载更新
+class AboutPage extends StatefulWidget {
+  const AboutPage({super.key});
+
+  @override
+  State<AboutPage> createState() => _AboutPageState();
+}
+
+class _AboutPageState extends State<AboutPage> {
+  String _version = '';
+  String _build = '';
+  bool _checking = false;
+  bool _checked = false;
+  bool _hasUpdate = false;
+  String _latestTag = '';
+  String _latestNotes = '';
+  String? _assetUrl;
+  String? _error;
+  bool _downloading = false;
+  double _progress = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInfo();
+  }
+
+  Future<void> _loadInfo() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (!mounted) return;
+      setState(() {
+        _version = info.version;
+        _build = info.buildNumber;
+      });
+    } catch (_) {}
+  }
+
+  static int _cmpVer(String a, String b) {
+    final pa = a.replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[.+\-]'));
+    final pb = b.replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[.+\-]'));
+    final n = pa.length > pb.length ? pa.length : pb.length;
+    for (var i = 0; i < n; i++) {
+      final x = i < pa.length ? int.tryParse(pa[i]) ?? 0 : 0;
+      final y = i < pb.length ? int.tryParse(pb[i]) ?? 0 : 0;
+      if (x != y) return x.compareTo(y);
+    }
+    return 0;
+  }
+
+  Future<void> _checkUpdate() async {
+    setState(() {
+      _checking = true;
+      _error = null;
+      _checked = false;
+      _hasUpdate = false;
+      _latestTag = '';
+      _latestNotes = '';
+      _assetUrl = null;
+    });
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final req = await client.getUrl(
+          Uri.parse('https://api.github.com/repos/$kGithubRepo/releases/latest'));
+      req.headers.set('Accept', 'application/vnd.github+json');
+      req.headers.set('User-Agent', 'remote-control-app');
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode != 200) {
+        throw Exception('GitHub 返回 ${resp.statusCode}');
+      }
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      final tag = (j['tag_name'] ?? '').toString();
+      String? url;
+      for (final a in (j['assets'] as List? ?? [])) {
+        final n = (a['name'] ?? '').toString();
+        if (n.endsWith('.apk')) {
+          url = a['browser_download_url']?.toString();
+          break;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _latestTag = tag;
+        _latestNotes = (j['body'] ?? '').toString().trim();
+        _assetUrl = url;
+        _checked = true;
+        _hasUpdate = tag.isNotEmpty && _cmpVer(tag, _version) > 0 && url != null;
+      });
+    } catch (e) {
+      if (mounted) setState(() => _error = '检查更新失败：$e');
+    } finally {
+      client.close(force: true);
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Future<void> _downloadAndInstall() async {
+    final url = _assetUrl;
+    if (url == null) return;
+    setState(() {
+      _downloading = true;
+      _progress = 0;
+      _error = null;
+    });
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set('User-Agent', 'remote-control-app');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        throw Exception('下载失败 HTTP ${resp.statusCode}');
+      }
+      final total = resp.contentLength;
+      final dir = await getTemporaryDirectory();
+      final file = File('${dir.path}/update.apk');
+      final sink = file.openWrite();
+      var got = 0;
+      var last = DateTime.now();
+      await for (final chunk in resp) {
+        sink.add(chunk);
+        got += chunk.length;
+        if (DateTime.now().difference(last).inMilliseconds > 250) {
+          last = DateTime.now();
+          if (mounted) {
+            setState(() => _progress = total > 0 ? got / total : 0);
+          }
+        }
+      }
+      await sink.close();
+      if (mounted) setState(() => _progress = 1);
+      await const MethodChannel('com.ch.remote_control/install')
+          .invokeMethod('installApk', {'path': file.path});
+    } catch (e) {
+      if (mounted) setState(() => _error = '更新失败：$e');
+    } finally {
+      client.close(force: true);
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('关于')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const SizedBox(height: 8),
+          Icon(Icons.phonelink_lock, size: 56, color: cs.primary),
+          const SizedBox(height: 10),
+          const Center(
+            child: Text('远控',
+                style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600)),
+          ),
+          const SizedBox(height: 4),
+          Center(
+            child: Text(
+              _version.isEmpty ? '版本 …' : '版本 $_version（build $_build）',
+              style: TextStyle(color: cs.onSurfaceVariant),
+            ),
+          ),
+          const SizedBox(height: 24),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.code),
+              title: const Text('GitHub 项目'),
+              subtitle: const Text(kGithubUrl),
+              onTap: () {},
+            ),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: _checking ? null : _checkUpdate,
+            icon: _checking
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.system_update_alt),
+            label: Text(_checking ? '检查中…' : '检查更新'),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 12),
+            Text(_error!, style: TextStyle(color: cs.error)),
+          ],
+          if (_checked && !_hasUpdate) ...[
+            const SizedBox(height: 12),
+            const Center(child: Text('已是最新版本')),
+          ],
+          if (_hasUpdate) ...[
+            const SizedBox(height: 16),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('发现新版本 $_latestTag',
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w600)),
+                    if (_latestNotes.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(_latestNotes),
+                    ],
+                    const SizedBox(height: 12),
+                    if (_downloading) ...[
+                      LinearProgressIndicator(value: _progress > 0 ? _progress : null),
+                      const SizedBox(height: 6),
+                      Text('下载中 ${(_progress * 100).toStringAsFixed(0)}%'),
+                    ] else
+                      FilledButton.icon(
+                        onPressed: _downloadAndInstall,
+                        icon: const Icon(Icons.download),
+                        label: const Text('下载并安装'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 24),
+          Center(
+            child: Text(
+              '手机端远控客户端：通过 ws-scrcpy 网页串流控制本机安卓模拟器/设备',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
