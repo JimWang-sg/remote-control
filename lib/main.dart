@@ -409,7 +409,11 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           onPageFinished: (url) {
             if (!mounted) return;
             setState(() => _loading = false);
-            if (_bootstrapping) _injectAndOpenStream();
+            if (_bootstrapping) {
+              _injectAndOpenStream();
+            } else {
+              _injectTouchFix();
+            }
           },
           onWebResourceError: (e) {
             if (e.isForMainFrame == true && mounted) {
@@ -501,6 +505,57 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       await widget.onConfigChanged(_cfg);
     }
     if (mounted) _loadStream();
+  }
+
+  /// 触摸兜底：有的机型（华为/旧 WebView）上触摸事件没落在 .touch-layer 画布上，
+  /// ws-scrcpy 会直接丢弃。这里把落在别处的触摸重定向到 touch-layer，并上报一条诊断。
+  Future<void> _injectTouchFix() async {
+    final js = r"""
+(function(){
+  if (window.__rcTouchFix) return;
+  window.__rcTouchFix = true;
+  var host = '__HOST__';
+  function report(msg){ try { (new Image()).src = 'http://' + host + ':8766/d?m=' + encodeURIComponent(msg); } catch(e){} }
+  var tl = null;
+  function findTl(){ if (!tl || !document.body.contains(tl)) tl = document.querySelector('.touch-layer'); return tl; }
+  var reported = 0;
+  function conv(t, target){
+    return new Touch({identifier: t.identifier, target: target, clientX: t.clientX, clientY: t.clientY,
+      pageX: t.pageX, pageY: t.pageY, screenX: t.screenX, screenY: t.screenY,
+      radiusX: t.radiusX || 1, radiusY: t.radiusY || 1, rotationAngle: t.rotationAngle || 0, force: t.force || 1});
+  }
+  function fix(e){
+    var c = findTl();
+    if (!c || e.target === c) return;
+    try {
+      var ch = [], al = [], tt = [];
+      for (var i = 0; i < e.changedTouches.length; i++) ch.push(conv(e.changedTouches[i], c));
+      for (var i = 0; i < e.touches.length; i++) al.push(conv(e.touches[i], c));
+      for (var i = 0; i < e.targetTouches.length; i++) tt.push(conv(e.targetTouches[i], c));
+      if (reported < 6) {
+        reported++;
+        var p0 = e.touches.length ? e.touches[0] : e.changedTouches[0];
+        var el = document.elementFromPoint(Math.round(p0.clientX), Math.round(p0.clientY));
+        report(e.type + ' target=' + (e.target.tagName||'') + '.' + (e.target.className||'') +
+               ' under=' + (el ? el.tagName + '.' + (el.className||'') : 'null') +
+               ' vp=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio +
+               ' tl=' + c.width + 'x' + c.height + ' css=' + c.clientWidth + 'x' + c.clientHeight);
+      }
+      var ev = new TouchEvent(e.type, {touches: al, targetTouches: tt, changedTouches: ch,
+        bubbles: true, cancelable: true, view: window});
+      e.stopPropagation();
+      e.preventDefault();
+      c.dispatchEvent(ev);
+    } catch (err) { report('err ' + err); }
+  }
+  ['touchstart','touchmove','touchend','touchcancel'].forEach(function(n){
+    document.addEventListener(n, fix, {capture: true, passive: false});
+  });
+})();
+""".replaceAll('__HOST__', _cfg.host);
+    try {
+      await _controller.runJavaScript(js);
+    } catch (_) {}
   }
 
   void _loadStream([String? player]) {
