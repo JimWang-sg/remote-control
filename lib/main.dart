@@ -1231,9 +1231,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           _loadStream();
           return;
         }
-        // 全屏时从侧边滑动（系统返回手势）映射为远控设备的返回键
-        final sent = await _sendRemoteBack();
-        if (!sent && mounted) _openMenu();
+        // 全屏时从侧边滑动（系统返回手势）只映射为远控设备的返回键，不再弹出控制菜单
+        await _sendRemoteBack();
       },
       child: Scaffold(
         backgroundColor: Colors.black,
