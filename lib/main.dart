@@ -580,6 +580,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _loading = true;
   String? _error;
   bool _isList = false;
+  bool _audioOn = false;
   bool _bootstrapping = false;
   AppLifecycleState? _lastLifecycle;
   Timer? _watchdog;
@@ -614,6 +615,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               _injectAndOpenStream();
             } else {
               _injectTouchFix();
+              if (_audioOn) _setAudio(true);
             }
           },
           onWebResourceError: (e) {
@@ -729,6 +731,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         if (d && (d instanceof ArrayBuffer || ArrayBuffer.isView(d))) {
           var u8 = d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
           if (u8.length >= 29 && u8[0] === 2) {
+            window.__rcCtrlWs = this;
             var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
             var act = u8[1], px = dv.getUint32(10), py = dv.getUint32(14),
                 pw = dv.getUint16(18), ph = dv.getUint16(20), pp = dv.getUint16(22), pb = dv.getUint32(24);
@@ -790,6 +793,46 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   ['touchstart','touchmove','touchend','touchcancel'].forEach(function(n){
     document.addEventListener(n, fix, {capture: true, passive: false});
   });
+
+  // 通过控制 WebSocket 直接发 KEYCODE_BACK(4)：type=0, action, keycode, repeat, meta
+  window.__rcBack = function(){
+    try {
+      var ws = window.__rcCtrlWs;
+      if (ws && ws.readyState === 1) {
+        var b = new ArrayBuffer(14), d = new DataView(b);
+        d.setInt8(0, 0); d.setInt32(2, 4); d.setInt32(6, 0); d.setInt32(10, 0);
+        d.setInt8(1, 0); ws.send(b);
+        d.setInt8(1, 1); ws.send(b);
+        return true;
+      }
+    } catch(e){}
+    try {
+      var btn = document.querySelector('button.control-button[title="Back"]');
+      if (btn) {
+        btn.dispatchEvent(new MouseEvent('mousedown', {bubbles:true}));
+        btn.dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));
+        return true;
+      }
+    } catch(e){}
+    return false;
+  };
+
+  // 本地播放被控设备的音频流
+  window.__rcAudioSet = function(on, url){
+    try {
+      if (!on) {
+        if (window.__rcAudio) { window.__rcAudio.pause(); window.__rcAudio.src = ''; window.__rcAudio = null; }
+        return false;
+      }
+      if (!window.__rcAudio || window.__rcAudio.src !== url) {
+        window.__rcAudio = new Audio(url);
+        window.__rcAudio.preload = 'none';
+      }
+      var p = window.__rcAudio.play();
+      if (p && p.catch) p.catch(function(){});
+      return true;
+    } catch(e){ return false; }
+  };
 })();
 """.replaceAll('__HOST__', _cfg.host);
     try {
@@ -829,20 +872,26 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
   }
 
-  /// 把系统返回（全屏下从侧边滑动）转发为远控设备的返回键：点 ws-scrcpy 工具栏的 Back 按钮
+  /// 把系统返回（全屏下从侧边滑动）转发为远控设备的返回键
   Future<bool> _sendRemoteBack() async {
     if (_isList) return false;
     try {
       final raw = await _controller.runJavaScriptReturningResult(
-          "(()=>{const b=document.querySelector('button.control-button[title=\"Back\"]');"
-          " if(!b) return false;"
-          " b.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));"
-          " b.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));"
-          " return true;})()");
+          "window.__rcBack ? window.__rcBack() : false");
       return raw.toString().replaceAll('"', '').trim() == 'true';
     } catch (_) {
       return false;
     }
+  }
+
+  /// 开关本地播放被控设备的声音
+  Future<void> _setAudio(bool on) async {
+    setState(() => _audioOn = on);
+    final url = 'http://${_cfg.host}:8092/audio.mp3';
+    try {
+      await _controller.runJavaScript(
+          "window.__rcAudioSet ? window.__rcAudioSet(${on ? 'true' : 'false'}, '$url') : false");
+    } catch (_) {}
   }
 
   Future<void> _openMenu() async {
@@ -857,6 +906,11 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               leading: const Icon(Icons.arrow_back),
               title: const Text('远程返回键'),
               onTap: () => Navigator.pop(ctx, 'back'),
+            ),
+            ListTile(
+              leading: Icon(_audioOn ? Icons.volume_up : Icons.volume_off),
+              title: Text(_audioOn ? '声音：开' : '声音：关'),
+              onTap: () => Navigator.pop(ctx, 'audio'),
             ),
             ListTile(
               leading: const Icon(Icons.refresh),
@@ -896,6 +950,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     switch (action) {
       case 'back':
         _sendRemoteBack();
+      case 'audio':
+        _setAudio(!_audioOn);
       case 'reload':
         _isList ? _loadList() : _start();
       case 'list':
