@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:local_auth/local_auth.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -11,6 +13,33 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 const kGithubRepo = 'JimWang-sg/remote-control';
 const kGithubUrl = 'https://github.com/JimWang-sg/remote-control';
+
+final LocalAuthentication _localAuth = LocalAuthentication();
+
+/// 本地指纹/生物识别验证；设备不支持或未录入生物识别时返回 false。
+Future<bool> biometricGate(String reason) async {
+  try {
+    if (!await _localAuth.isDeviceSupported()) return false;
+    if (!await _localAuth.canCheckBiometrics) return false;
+    return await _localAuth.authenticate(
+      localizedReason: reason,
+      biometricOnly: true,
+      persistAcrossBackgrounding: true,
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+/// 设备是否具备可用的生物识别（用于决定是否启用 App 锁）
+Future<bool> biometricsAvailable() async {
+  try {
+    return await _localAuth.isDeviceSupported() &&
+        await _localAuth.canCheckBiometrics;
+  } catch (_) {
+    return false;
+  }
+}
 
 const _players = <String, String>{
   'webcodecs': 'WebCodecs（推荐，新系统）',
@@ -119,19 +148,60 @@ class RootPage extends StatefulWidget {
   State<RootPage> createState() => _RootPageState();
 }
 
-class _RootPageState extends State<RootPage> {
+class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
   AppConfig? _cfg;
   bool _loading = true;
+  bool _lockEnabled = false;
+  bool _locked = false;
+  bool _authing = false;
 
   @override
   void initState() {
     super.initState();
-    ConfigStore.load().then((c) {
+    WidgetsBinding.instance.addObserver(this);
+    ConfigStore.load().then((c) async {
       if (!mounted) return;
       setState(() {
         _cfg = c;
         _loading = false;
       });
+      final can = await biometricsAvailable();
+      if (!mounted) return;
+      if (can) {
+        setState(() {
+          _lockEnabled = true;
+          _locked = true;
+        });
+        _unlock();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_lockEnabled) return;
+    if (state == AppLifecycleState.paused) {
+      // 切到后台就重新上锁
+      _locked = true;
+    } else if (state == AppLifecycleState.resumed && _locked && !_authing) {
+      _unlock();
+    }
+  }
+
+  Future<void> _unlock() async {
+    if (_authing) return;
+    setState(() => _authing = true);
+    final ok = await biometricGate('验证指纹以打开远控');
+    if (!mounted) return;
+    setState(() {
+      _authing = false;
+      if (ok) _locked = false;
     });
   }
 
@@ -139,6 +209,29 @@ class _RootPageState extends State<RootPage> {
   Widget build(BuildContext context) {
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (_locked) {
+      return Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.fingerprint, size: 64, color: Colors.white54),
+              const SizedBox(height: 16),
+              const Text('已锁定', style: TextStyle(fontSize: 18)),
+              const SizedBox(height: 8),
+              const Text('验证指纹后继续使用',
+                  style: TextStyle(color: Colors.white54, fontSize: 13)),
+              const SizedBox(height: 24),
+              FilledButton.icon(
+                onPressed: _authing ? null : _unlock,
+                icon: const Icon(Icons.fingerprint, size: 18),
+                label: Text(_authing ? '等待验证…' : '验证指纹'),
+              ),
+            ],
+          ),
+        ),
+      );
     }
     final cfg = _cfg;
     if (cfg == null) {
@@ -221,6 +314,51 @@ class _SetupPageState extends State<SetupPage> {
         player: _player,
       );
 
+  Future<void> _scan() async {
+    final text = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const ScanPage()),
+    );
+    if (text == null || text.trim().isEmpty) return;
+    _applyScan(text.trim());
+  }
+
+  /// 解析二维码内容：JSON / 带 udid 的 ws-scrcpy 链接 / http(s)://host:port / host:port
+  void _applyScan(String text) {
+    String? host, port, udid;
+    try {
+      final j = jsonDecode(text);
+      if (j is Map) {
+        host = (j['host'] ?? j['server'])?.toString();
+        port = j['port']?.toString();
+        udid = j['udid']?.toString();
+      }
+    } catch (_) {}
+    if (host == null) {
+      Uri? u;
+      try {
+        u = Uri.parse(text.contains('://') ? text : 'http://$text');
+      } catch (_) {
+        u = null;
+      }
+      if (u != null && u.host.isNotEmpty) {
+        host = u.host;
+        if (u.hasPort) port = u.port.toString();
+        final q = u.queryParameters['udid'];
+        if (q != null && q.isNotEmpty) udid = q;
+        final frag = Uri.splitQueryString(u.fragment.replaceFirst('#!', ''));
+        if ((udid == null || udid.isEmpty) && frag['udid'] != null) {
+          udid = frag['udid'];
+        }
+      }
+    }
+    if (host == null) return;
+    setState(() {
+      _host.text = host!;
+      if (port != null && port.isNotEmpty) _port.text = port;
+      if (udid != null && udid.isNotEmpty) _udid.text = udid;
+    });
+  }
+
   Future<void> _test() async {
     setState(() {
       _testing = true;
@@ -256,6 +394,13 @@ class _SetupPageState extends State<SetupPage> {
       appBar: AppBar(
         title: Text(widget.firstRun ? '远控 · 首次配置' : '设置'),
         automaticallyImplyLeading: !widget.firstRun,
+        actions: [
+          IconButton(
+            tooltip: '扫码填入',
+            icon: const Icon(Icons.qr_code_scanner),
+            onPressed: _scan,
+          ),
+        ],
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
@@ -355,6 +500,62 @@ class _SetupPageState extends State<SetupPage> {
           const Text(
             '提示：设备列表里有模拟器和已连接的真机，UDID 可在网页设备列表里查看。',
             style: TextStyle(color: Colors.white38, fontSize: 12),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 本地摄像头扫码页：识别后把内容回传给设置页
+class ScanPage extends StatefulWidget {
+  const ScanPage({super.key});
+
+  @override
+  State<ScanPage> createState() => _ScanPageState();
+}
+
+class _ScanPageState extends State<ScanPage> {
+  final MobileScannerController _controller = MobileScannerController();
+  bool _sent = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onDetect(BarcodeCapture capture) {
+    if (_sent) return;
+    for (final b in capture.barcodes) {
+      final v = b.rawValue;
+      if (v != null && v.trim().isNotEmpty) {
+        _sent = true;
+        Navigator.of(context).pop(v);
+        return;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(title: const Text('扫码')),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          MobileScanner(controller: _controller, onDetect: _onDetect),
+          const Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text(
+                '对准二维码：服务器地址、设备 UDID 或 ws-scrcpy 链接',
+                style: TextStyle(color: Colors.white70, fontSize: 13),
+                textAlign: TextAlign.center,
+              ),
+            ),
           ),
         ],
       ),
@@ -747,6 +948,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _openSettings() async {
+    final ok = await biometricGate('验证指纹后进入设置');
+    if (!ok) return;
+    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => SetupPage(
