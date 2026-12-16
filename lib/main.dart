@@ -507,18 +507,34 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     if (mounted) _loadStream();
   }
 
-  /// 触摸兜底：有的机型（华为/旧 WebView）上触摸事件没落在 .touch-layer 画布上，
-  /// ws-scrcpy 会直接丢弃。这里把落在别处的触摸重定向到 touch-layer，并上报一条诊断。
+  /// 触摸兜底：有的机型上视频区的触摸没落在 .touch-layer 画布上，ws-scrcpy 会直接丢弃。
+  /// 这里只对 .video 区域内的触摸重定向到 touch-layer（不碰右侧控制按钮），并上报诊断。
   Future<void> _injectTouchFix() async {
     final js = r"""
 (function(){
   if (window.__rcTouchFix) return;
   window.__rcTouchFix = true;
   var host = '__HOST__';
-  function report(msg){ try { (new Image()).src = 'http://' + host + ':8766/d?m=' + encodeURIComponent(msg); } catch(e){} }
+  var sent = 0;
+  function report(msg){
+    try { if (sent++ < 14) (new Image()).src = 'http://' + host + ':8766/d?m=' + encodeURIComponent(msg); } catch(e){}
+  }
+  function cls(el){ if(!el) return 'null'; var c = el.className; if (c && c.baseVal !== undefined) c = c.baseVal; return el.tagName + '.' + (c || ''); }
+  window.__rcTouchSent = 0;
+  try {
+    var _send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function(d){
+      try {
+        if (d && (d instanceof ArrayBuffer || ArrayBuffer.isView(d))) {
+          var u8 = d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+          if (u8.length > 0 && u8[0] === 2) window.__rcTouchSent++;
+        }
+      } catch(e){}
+      return _send.apply(this, arguments);
+    };
+  } catch(e){}
   var tl = null;
   function findTl(){ if (!tl || !document.body.contains(tl)) tl = document.querySelector('.touch-layer'); return tl; }
-  var reported = 0;
   function conv(t, target){
     return new Touch({identifier: t.identifier, target: target, clientX: t.clientX, clientY: t.clientY,
       pageX: t.pageX, pageY: t.pageY, screenX: t.screenX, screenY: t.screenY,
@@ -526,20 +542,34 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   }
   function fix(e){
     var c = findTl();
-    if (!c || e.target === c) return;
+    if (!c) return;
+    var t = e.target;
+    var inVideo = !!(t && t.closest && t.closest('.video'));
+    if (t === c) {
+      if (e.type === 'touchend') {
+        report('END target=' + cls(t) + ' sent=' + window.__rcTouchSent);
+      }
+      if (e.type === 'touchstart') {
+        var p0 = e.touches.length ? e.touches[0] : e.changedTouches[0];
+        report('OK ' + e.type + ' xy=' + Math.round(p0.clientX) + ',' + Math.round(p0.clientY) +
+               ' target=' + cls(t) + ' under=' + cls(document.elementFromPoint(Math.round(p0.clientX), Math.round(p0.clientY))) +
+               ' sent=' + window.__rcTouchSent);
+      }
+      return;
+    }
+    if (!inVideo) return;   // 控制按钮等其它区域不动
     try {
       var ch = [], al = [], tt = [];
       for (var i = 0; i < e.changedTouches.length; i++) ch.push(conv(e.changedTouches[i], c));
       for (var i = 0; i < e.touches.length; i++) al.push(conv(e.touches[i], c));
       for (var i = 0; i < e.targetTouches.length; i++) tt.push(conv(e.targetTouches[i], c));
-      if (reported < 6) {
-        reported++;
-        var p0 = e.touches.length ? e.touches[0] : e.changedTouches[0];
-        var el = document.elementFromPoint(Math.round(p0.clientX), Math.round(p0.clientY));
-        report(e.type + ' target=' + (e.target.tagName||'') + '.' + (e.target.className||'') +
-               ' under=' + (el ? el.tagName + '.' + (el.className||'') : 'null') +
+      if (e.type === 'touchstart') {
+        var p1 = e.touches.length ? e.touches[0] : e.changedTouches[0];
+        report('FIX ' + e.type + ' xy=' + Math.round(p1.clientX) + ',' + Math.round(p1.clientY) +
+               ' target=' + cls(t) + ' under=' + cls(document.elementFromPoint(Math.round(p1.clientX), Math.round(p1.clientY))) +
+               ' tl=' + c.width + 'x' + c.height + ' css=' + c.clientWidth + 'x' + c.clientHeight +
                ' vp=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio +
-               ' tl=' + c.width + 'x' + c.height + ' css=' + c.clientWidth + 'x' + c.clientHeight);
+               ' sent=' + window.__rcTouchSent);
       }
       var ev = new TouchEvent(e.type, {touches: al, targetTouches: tt, changedTouches: ch,
         bubbles: true, cancelable: true, view: window});
