@@ -304,6 +304,11 @@ class _SetupPageState extends State<SetupPage> {
   late String _player;
   String? _testResult;
   bool _testing = false;
+  final TextEditingController _devW = TextEditingController();
+  final TextEditingController _devH = TextEditingController();
+  final TextEditingController _devD = TextEditingController();
+  String? _devMsg;
+  bool _devBusy = false;
 
   @override
   void initState() {
@@ -389,6 +394,60 @@ class _SetupPageState extends State<SetupPage> {
       if (port != null && port.isNotEmpty) _port.text = port;
       if (udid != null && udid.isNotEmpty) _udid.text = udid;
     });
+  }
+
+  Future<Map<String, dynamic>> _deviceCall(String path, Map<String, String> q) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final uri = Uri.http('${_host.text.trim()}:8093', path,
+          {...q, 'udid': _udid.text.trim()});
+      final req = await client.postUrl(uri);
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      return jsonDecode(body) as Map<String, dynamic>;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _applyDevice() async {
+    if (_devBusy) return;
+    final q = <String, String>{};
+    if (_devW.text.trim().isNotEmpty) q['width'] = _devW.text.trim();
+    if (_devH.text.trim().isNotEmpty) q['height'] = _devH.text.trim();
+    if (_devD.text.trim().isNotEmpty) q['density'] = _devD.text.trim();
+    if (q.isEmpty) {
+      setState(() => _devMsg = '请至少填写宽/高或 DPI');
+      return;
+    }
+    setState(() {
+      _devBusy = true;
+      _devMsg = '应用中…';
+    });
+    try {
+      final r = await _deviceCall('/device/apply', q);
+      setState(() => _devMsg = r['ok'] == true ? '已应用' : '失败：${r['error'] ?? r}');
+    } catch (e) {
+      setState(() => _devMsg = '失败：$e');
+    } finally {
+      if (mounted) setState(() => _devBusy = false);
+    }
+  }
+
+  Future<void> _resetDevice() async {
+    if (_devBusy) return;
+    setState(() {
+      _devBusy = true;
+      _devMsg = '恢复中…';
+    });
+    try {
+      final r = await _deviceCall('/device/reset', {});
+      setState(() => _devMsg = r['ok'] == true ? '已恢复默认' : '失败：${r['error'] ?? r}');
+    } catch (e) {
+      setState(() => _devMsg = '失败：$e');
+    } finally {
+      if (mounted) setState(() => _devBusy = false);
+    }
   }
 
   Future<void> _test() async {
@@ -568,6 +627,72 @@ class _SetupPageState extends State<SetupPage> {
           if (_testResult != null) ...[
             const SizedBox(height: 12),
             Text(_testResult!, style: const TextStyle(fontSize: 13)),
+          ],
+          const SizedBox(height: 20),
+          const Align(
+            alignment: Alignment.centerLeft,
+            child: Text('远程手机配置（修改被控设备的分辨率 / DPI）',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _devW,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '宽',
+                    hintText: '1080',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _devH,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '高',
+                    hintText: '2400',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _devD,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'DPI',
+                    hintText: '420',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              OutlinedButton.icon(
+                onPressed: _devBusy ? null : _applyDevice,
+                icon: const Icon(Icons.tune, size: 18),
+                label: const Text('应用到被控手机'),
+              ),
+              const SizedBox(width: 12),
+              OutlinedButton.icon(
+                onPressed: _devBusy ? null : _resetDevice,
+                icon: const Icon(Icons.restore, size: 18),
+                label: const Text('恢复默认'),
+              ),
+            ],
+          ),
+          if (_devMsg != null) ...[
+            const SizedBox(height: 8),
+            Text(_devMsg!, style: const TextStyle(fontSize: 13)),
           ],
           const SizedBox(height: 24),
           const Text(
