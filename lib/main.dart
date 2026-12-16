@@ -61,6 +61,9 @@ class AppConfig {
   String pass;
   String udid;
   String player;
+  String maxSize; // 远程画面长边像素，0=不限制
+  String bitRate; // 码率 kbps，0=默认
+  String maxFps; // 最大帧率，0=默认
 
   AppConfig({
     this.host = '192.168.0.181',
@@ -69,15 +72,26 @@ class AppConfig {
     this.pass = '',
     this.udid = 'emulator-5554',
     this.player = 'webcodecs',
+    this.maxSize = '0',
+    this.bitRate = '0',
+    this.maxFps = '0',
   });
 
   String get baseUrl => 'http://$host:$port';
 
-  String streamUrl([String? playerOverride]) =>
-      '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
-      '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
-      '&ws=${Uri.encodeComponent('ws://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
-      '&fitToScreen=false';
+  String streamUrl([String? playerOverride]) {
+    final extra = StringBuffer();
+    final ms = int.tryParse(maxSize) ?? 0;
+    final br = int.tryParse(bitRate) ?? 0;
+    final fps = int.tryParse(maxFps) ?? 0;
+    if (ms > 0) extra.write('&maxSize=$ms');
+    if (br > 0) extra.write('&bitRate=${br * 1000}');
+    if (fps > 0) extra.write('&maxFps=$fps');
+    return '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
+        '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
+        '&ws=${Uri.encodeComponent('ws://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
+        '&fitToScreen=false$extra';
+  }
 
   Map<String, dynamic> toJson() => {
         'host': host,
@@ -86,6 +100,9 @@ class AppConfig {
         'pass': pass,
         'udid': udid,
         'player': player,
+        'maxSize': maxSize,
+        'bitRate': bitRate,
+        'maxFps': maxFps,
       };
 
   factory AppConfig.fromJson(Map<String, dynamic> j) => AppConfig(
@@ -95,6 +112,9 @@ class AppConfig {
         pass: (j['pass'] ?? '').toString(),
         udid: (j['udid'] ?? 'emulator-5554').toString(),
         player: (j['player'] ?? 'webcodecs').toString(),
+        maxSize: (j['maxSize'] ?? '0').toString(),
+        bitRate: (j['bitRate'] ?? '0').toString(),
+        maxFps: (j['maxFps'] ?? '0').toString(),
       );
 }
 
@@ -278,6 +298,9 @@ class _SetupPageState extends State<SetupPage> {
   late final TextEditingController _user;
   late final TextEditingController _pass;
   late final TextEditingController _udid;
+  late final TextEditingController _maxSize;
+  late final TextEditingController _bitRate;
+  late final TextEditingController _maxFps;
   late String _player;
   String? _testResult;
   bool _testing = false;
@@ -290,6 +313,9 @@ class _SetupPageState extends State<SetupPage> {
     _user = TextEditingController(text: widget.initial.user);
     _pass = TextEditingController(text: widget.initial.pass);
     _udid = TextEditingController(text: widget.initial.udid);
+    _maxSize = TextEditingController(text: widget.initial.maxSize);
+    _bitRate = TextEditingController(text: widget.initial.bitRate);
+    _maxFps = TextEditingController(text: widget.initial.maxFps);
     _player = _players.containsKey(widget.initial.player)
         ? widget.initial.player
         : 'webcodecs';
@@ -302,6 +328,9 @@ class _SetupPageState extends State<SetupPage> {
     _user.dispose();
     _pass.dispose();
     _udid.dispose();
+    _maxSize.dispose();
+    _bitRate.dispose();
+    _maxFps.dispose();
     super.dispose();
   }
 
@@ -312,6 +341,9 @@ class _SetupPageState extends State<SetupPage> {
         pass: _pass.text,
         udid: _udid.text.trim(),
         player: _player,
+        maxSize: _maxSize.text.trim().isEmpty ? '0' : _maxSize.text.trim(),
+        bitRate: _bitRate.text.trim().isEmpty ? '0' : _bitRate.text.trim(),
+        maxFps: _maxFps.text.trim().isEmpty ? '0' : _maxFps.text.trim(),
       );
 
   Future<void> _scan() async {
@@ -454,6 +486,47 @@ class _SetupPageState extends State<SetupPage> {
               hintText: 'emulator-5554',
               border: OutlineInputBorder(),
             ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _maxSize,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '分辨率长边',
+                    hintText: '0=原始',
+                    helperText: '如 1080 / 720',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _bitRate,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '码率 kbps',
+                    hintText: '0=默认',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _maxFps,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '帧率',
+                    hintText: '0=默认',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
