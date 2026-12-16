@@ -548,29 +548,22 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   } catch(e){}
   var tl = null;
   function findTl(){ if (!tl || !document.body.contains(tl)) tl = document.querySelector('.touch-layer'); return tl; }
+  function clampForce(f){
+    if (typeof f !== 'number' || !isFinite(f) || f <= 0) return 1;
+    return f > 1 ? 1 : f;
+  }
   function conv(t, target){
     return new Touch({identifier: t.identifier, target: target, clientX: t.clientX, clientY: t.clientY,
       pageX: t.pageX, pageY: t.pageY, screenX: t.screenX, screenY: t.screenY,
-      radiusX: t.radiusX || 1, radiusY: t.radiusY || 1, rotationAngle: t.rotationAngle || 0, force: t.force || 1});
+      radiusX: t.radiusX || 1, radiusY: t.radiusY || 1, rotationAngle: t.rotationAngle || 0, force: clampForce(t.force)});
   }
   function fix(e){
+    if (e.__rcSyn) return;   // 我们自己派发的合成事件，不再拦截（避免递归）
     var c = findTl();
     if (!c) return;
     var t = e.target;
     var inVideo = !!(t && t.closest && t.closest('.video'));
-    if (t === c) {
-      if (e.type === 'touchend') {
-        report('END target=' + cls(t) + ' sent=' + window.__rcTouchSent);
-      }
-      if (e.type === 'touchstart') {
-        var p0 = e.touches.length ? e.touches[0] : e.changedTouches[0];
-        report('OK ' + e.type + ' xy=' + Math.round(p0.clientX) + ',' + Math.round(p0.clientY) +
-               ' target=' + cls(t) + ' under=' + cls(document.elementFromPoint(Math.round(p0.clientX), Math.round(p0.clientY))) +
-               ' force=' + p0.force + ' sent=' + window.__rcTouchSent);
-      }
-      return;
-    }
-    if (!inVideo) return;   // 控制按钮等其它区域不动
+    if (t !== c && !inVideo) return;   // 控制按钮等其它区域不动
     try {
       var ch = [], al = [], tt = [];
       for (var i = 0; i < e.changedTouches.length; i++) ch.push(conv(e.changedTouches[i], c));
@@ -578,19 +571,21 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       for (var i = 0; i < e.targetTouches.length; i++) tt.push(conv(e.targetTouches[i], c));
       if (e.type === 'touchstart') {
         var p1 = e.touches.length ? e.touches[0] : e.changedTouches[0];
-        report('FIX ' + e.type + ' xy=' + Math.round(p1.clientX) + ',' + Math.round(p1.clientY) +
-               ' target=' + cls(t) + ' under=' + cls(document.elementFromPoint(Math.round(p1.clientX), Math.round(p1.clientY))) +
-               ' tl=' + c.width + 'x' + c.height + ' css=' + c.clientWidth + 'x' + c.clientHeight +
-               ' vp=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio +
-               ' sent=' + window.__rcTouchSent);
+        report((t === c ? 'OK ' : 'FIX ') + 'touchstart xy=' + Math.round(p1.clientX) + ',' + Math.round(p1.clientY) +
+               ' target=' + cls(t) + ' force=' + p1.force + ' sent=' + window.__rcTouchSent);
+      }
+      if (e.type === 'touchend') {
+        report('END sent=' + window.__rcTouchSent);
       }
       var ev = new TouchEvent(e.type, {touches: al, targetTouches: tt, changedTouches: ch,
         bubbles: true, cancelable: true, view: window});
+      ev.__rcSyn = true;
       e.stopPropagation();
       e.preventDefault();
       c.dispatchEvent(ev);
     } catch (err) { report('err ' + err); }
   }
+
   ['touchstart','touchmove','touchend','touchcancel'].forEach(function(n){
     document.addEventListener(n, fix, {capture: true, passive: false});
   });
