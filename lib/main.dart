@@ -972,6 +972,14 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
 (function(){
   if (window.__rcTouchFix) return;
   window.__rcTouchFix = true;
+  try {
+    var st = document.createElement('style');
+    st.textContent = '.control-buttons-list,.more-box{display:none!important}' +
+      'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important}' +
+      '.device-view,.video{width:100vw!important;height:100dvh!important}' +
+      '.video-layer,.touch-layer{width:100%!important;height:100%!important}';
+    document.head.appendChild(st);
+  } catch(e){}
   var host = '__HOST__';
   var sent = 0;
   function report(msg){
@@ -1250,7 +1258,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       context: context,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: Column(
+        child: SingleChildScrollView(
+          child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
@@ -1295,11 +1304,18 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               onTap: () => Navigator.pop(ctx, 'about'),
             ),
             ListTile(
+              leading: const Icon(Icons.system_update_alt),
+              title: const Text('检查更新'),
+              subtitle: const Text('下载并安装新版本'),
+              onTap: () => Navigator.pop(ctx, 'update'),
+            ),
+            ListTile(
               leading: const Icon(Icons.exit_to_app),
               title: const Text('退出'),
               onTap: () => Navigator.pop(ctx, 'exit'),
             ),
           ],
+          ),
         ),
       ),
     );
@@ -1324,6 +1340,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       case 'settings':
         _openSettings();
       case 'about':
+      case 'update':
         Navigator.of(context).push(
           MaterialPageRoute(builder: (_) => const AboutPage()),
         );
