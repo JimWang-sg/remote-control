@@ -844,7 +844,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _loading = true;
   String? _error;
   bool _isList = false;
-  bool _audioOn = false;
+  bool _audioOn = true;
+  bool _audioRunning = false;
   int _audioGen = 0;
   HttpClient? _audioClient;
   static const _audioChannel = MethodChannel('com.ch.remote_control/audio');
@@ -1428,7 +1429,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   /// 原 WebView fetch + WebAudio 长时间会停读卡死（服务端缓冲堆满），改原生后
   /// 由 Dart 拉流、Kotlin AudioTrack 播放，断流自动重连。
   Future<void> _setAudio(bool on) async {
-    if (on == _audioOn && on) return;
+    if (on && _audioRunning) return;
+    _audioRunning = on;
     setState(() => _audioOn = on);
     _audioGen++;
     final gen = _audioGen;
@@ -1483,6 +1485,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       await Future.delayed(
           Duration(milliseconds: failures > 6 ? 5000 : 800 * failures));
     }
+    if (gen == _audioGen) _audioRunning = false;
   }
 
   Future<void> _openMenu() async {
