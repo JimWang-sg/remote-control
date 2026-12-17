@@ -22,6 +22,9 @@ class MainActivity : FlutterFragmentActivity() {
     private val audioQueue = ArrayBlockingQueue<ByteArray>(24)
     private val audioExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var audioRunning = false
+    @Volatile private var writtenBytes = 0L
+    @Volatile private var writeErrors = 0
+    @Volatile private var lastWriteRet = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,7 +68,9 @@ class MainActivity : FlutterFragmentActivity() {
                 }
                 if (!audioRunning) break
                 try {
-                    track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+                    val ret = track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+                    lastWriteRet = ret
+                    if (ret > 0) writtenBytes += ret else writeErrors++
                 } catch (e: Exception) {
                     break
                 }
@@ -146,6 +151,32 @@ class MainActivity : FlutterFragmentActivity() {
                             }
                         }
                         result.success(audioQueue.size)
+                    }
+                    "stats" -> {
+                        val t = audioTrack
+                        result.success(
+                            "state=${t?.state} play=${t?.playState} head=${t?.playbackHeadPosition} " +
+                            "written=$writtenBytes ret=$lastWriteRet err=$writeErrors queue=${audioQueue.size} running=$audioRunning"
+                        )
+                    }
+                    "testTone" -> {
+                        try {
+                            if (!audioRunning) startAudio(44100)
+                            val rate = 44100
+                            val buf = ByteArray(rate * 4)
+                            for (i in 0 until rate) {
+                                val v = (kotlin.math.sin(2 * Math.PI * 440 * i / rate) * 16000).toInt()
+                                buf[i * 4] = (v and 0xff).toByte()
+                                buf[i * 4 + 1] = ((v shr 8) and 0xff).toByte()
+                                buf[i * 4 + 2] = (v and 0xff).toByte()
+                                buf[i * 4 + 3] = ((v shr 8) and 0xff).toByte()
+                            }
+                            audioQueue.clear()
+                            audioQueue.offer(buf)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("tone_failed", e.message, null)
+                        }
                     }
                     "stop" -> {
                         stopAudio()

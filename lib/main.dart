@@ -1494,6 +1494,10 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _openMenu() async {
+    try {
+      final st = await _audioChannel.invokeMethod('stats');
+      if (st != null) _audioStatus = '$_audioStatus\n$st';
+    } catch (_) {}
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -1511,6 +1515,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               leading: Icon(_audioOn ? Icons.volume_up : Icons.volume_off),
               title: Text(_audioOn ? '声音：开' : '声音：关'),
               subtitle: Text(_audioStatus),
+              onLongPress: () async { try { await _audioChannel.invokeMethod('testTone'); } catch (_) {} },
               onTap: () => Navigator.pop(ctx, 'audio'),
             ),
             ListTile(
