@@ -54,6 +54,7 @@ class MainActivity : FlutterFragmentActivity() {
             .build()
         audioTrack = track
         audioRunning = true
+        track.setVolume(1.0f)
         track.play()
         audioExecutor.execute {
             while (audioRunning) {
@@ -126,8 +127,19 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     }
                     "write" -> {
-                        val bytes = call.argument<ByteArray>("bytes")
-                        if (bytes != null && audioRunning) {
+                        val raw = call.argument<ByteArray>("bytes")
+                        if (raw != null && audioRunning) {
+                            // 模拟器原始电平偏低（峰值约 16%），放大 3 倍并限幅
+                            val bytes = ByteArray(raw.size)
+                            var i = 0
+                            while (i + 1 < raw.size) {
+                                var v = (raw[i].toInt() and 0xff) or (raw[i + 1].toInt() shl 8)
+                                if (v > 32767) v -= 65536
+                                v = (v * 3).coerceIn(-32768, 32767)
+                                bytes[i] = (v and 0xff).toByte()
+                                bytes[i + 1] = ((v shr 8) and 0xff).toByte()
+                                i += 2
+                            }
                             // 队列满丢最旧的，贴回实时不积延迟
                             while (!audioQueue.offer(bytes)) {
                                 audioQueue.poll()
