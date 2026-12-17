@@ -19,7 +19,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val audioChannelName = "com.ch.remote_control/audio"
 
     private var audioTrack: AudioTrack? = null
-    private val audioQueue = ArrayBlockingQueue<ByteArray>(24)
+    private val audioQueue = ArrayBlockingQueue<ByteArray>(32)
     private val audioExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var audioRunning = false
     @Volatile private var writtenBytes = 0L
@@ -78,7 +78,7 @@ class MainActivity : FlutterFragmentActivity() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
             )
-            .setBufferSizeInBytes(((maxOf(minBuf * 2, sampleRate / 2) + 3) / 4) * 4)
+            .setBufferSizeInBytes(((maxOf(minBuf * 4, sampleRate) + 3) / 4) * 4)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         audioTrack = track
