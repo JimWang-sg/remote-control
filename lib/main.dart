@@ -845,6 +845,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   String? _error;
   bool _isList = false;
   bool _audioOn = false;
+  int _audioGen = 0;
+  HttpClient? _audioClient;
+  static const _audioChannel = MethodChannel('com.ch.remote_control/audio');
   bool _bootstrapping = false;
   AppLifecycleState? _lastLifecycle;
   Timer? _watchdog;
@@ -918,6 +921,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _audioOn = false;
+    _audioGen++;
+    _audioClient?.close(force: true);
     _watchdog?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -1024,8 +1030,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   try {
     var listCss = document.createElement('style');
     listCss.textContent =
-      'body.list{background:#0b0f14!important;color:#e8eef5!important;font-family:sans-serif!important}' +
-      'body.list #devices{padding:12px!important;box-sizing:border-box}' +
+      'html:has(body.list){overflow-y:auto!important;height:auto!important}' +
+      'body.list{background:#0b0f14!important;color:#e8eef5!important;font-family:sans-serif!important;overflow-y:auto!important;overflow-x:hidden!important;height:100dvh!important;touch-action:pan-y!important;-webkit-overflow-scrolling:touch}' +
+      'body.list #devices{padding:14px 14px 40px!important;box-sizing:border-box;max-width:640px;margin:0 auto}' +
       'body.list .device{background:#161e28!important;border:1px solid #263242;border-radius:16px;padding:16px!important;margin:0 0 14px!important}' +
       'body.list .device-name{font-size:20px!important;font-weight:700}' +
       'body.list .device-serial{color:#8fa3b8!important;font-size:13px!important}' +
@@ -1033,11 +1040,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       'body.list .desc-block{margin:6px 6px 0 0!important;border:none!important}' +
       'body.list .server_pid,body.list .net_interface{display:none!important}' +
       'body.list a{color:#7db4ff!important;text-decoration:none}' +
-      'body.list .rc-open{display:inline-block;background:#2f7cf6;color:#fff!important;padding:12px 18px;border-radius:12px;font-size:17px;font-weight:700;margin:8px 8px 0 0}' +
-      'body.list .rc-sub{display:inline-block;background:#223044;color:#cfe0f2!important;padding:9px 13px;border-radius:10px;font-size:14px;margin:8px 8px 0 0}' +
+      'body.list .rc-open{display:block;background:#2f7cf6;color:#fff!important;padding:14px 18px;border-radius:14px;font-size:17px;font-weight:700;margin:10px 0 0;text-align:center;box-sizing:border-box}' +
+      'body.list .rc-sub{display:inline-block;background:#223044;color:#cfe0f2!important;padding:9px 14px;border-radius:10px;font-size:14px;margin:10px 8px 0 0}' +
       'body.list .rc-tool{display:inline-block;color:#8fa3b8!important;font-size:13px;margin:10px 12px 0 0}' +
       'body.list .rc-badge{display:inline-block;background:#1d3a24;color:#7ee2a0;padding:2px 9px;border-radius:99px;font-size:12px;margin-left:8px;vertical-align:middle}' +
-      'body.list .rc-hint{color:#8fa3b8;font-size:14px;margin:2px 2px 14px;line-height:1.5}';
+      'body.list .rc-hint{color:#8fa3b8;font-size:14px;margin:6px 64px 16px 2px;line-height:1.6}' +
+      'body.list h1,body.list h2{font-size:22px!important;margin:4px 64px 14px 2px!important;color:#e8eef5!important}';
     document.head.appendChild(listCss);
     var rename = {
       'shell': '终端', 'devtools': '开发工具', 'list files': '文件',
@@ -1078,6 +1086,10 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       });
       var title = document.querySelector('h1,h2,.title');
       if (title && /Device Tracker/.test(title.textContent)) title.textContent = '设备列表';
+      document.querySelectorAll('h1,h2').forEach(function(h){ if (/Device Tracker/.test(h.textContent)) h.textContent = '设备列表'; });
+      // 模拟器副机排最前
+      var devs = document.querySelectorAll('.device');
+      devs.forEach(function(d){ if ((d.textContent||'').indexOf('emulator-') >= 0 && d.parentNode && d.parentNode.firstElementChild !== d) d.parentNode.insertBefore(d, d.parentNode.firstElementChild); });
       if (!document.querySelector('.rc-hint')) {
         var hint = document.createElement('div');
         hint.className = 'rc-hint';
@@ -1412,20 +1424,65 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     await _applyControlButtons();
   }
 
-  /// 开关本地播放被控设备的声音
+  /// 开关本地播放被控设备的声音：原生 AudioTrack 直播 PCM。
+  /// 原 WebView fetch + WebAudio 长时间会停读卡死（服务端缓冲堆满），改原生后
+  /// 由 Dart 拉流、Kotlin AudioTrack 播放，断流自动重连。
   Future<void> _setAudio(bool on) async {
+    if (on == _audioOn && on) return;
     setState(() => _audioOn = on);
-    // 低延迟 PCM 经 nginx Basic 认证；旧 MP3 流作回退
-    final url = '${_cfg.scheme}://${_cfg.host}:${_cfg.port}/device-api/audio/pcm';
-    final auth =
-        'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}';
-    // https 页面不能混 http 回退流；http 模式才用旧 MP3
-    final fallback =
-        _cfg.isHttps ? '' : 'http://${_cfg.host}:8092/audio.mp3';
-    try {
-      await _controller.runJavaScript(
-          "window.__rcAudioSet ? window.__rcAudioSet(${on ? 'true' : 'false'}, '$url', '$auth', '$fallback') : false");
-    } catch (_) {}
+    _audioGen++;
+    final gen = _audioGen;
+    _audioClient?.close(force: true);
+    _audioClient = null;
+    if (!on) {
+      try {
+        await _audioChannel.invokeMethod('stop');
+      } catch (_) {}
+      return;
+    }
+    var failures = 0;
+    while (_audioOn && gen == _audioGen && mounted) {
+      final client = deviceHttpClient(_cfg.host, seconds: 6);
+      _audioClient = client;
+      try {
+        await _audioChannel.invokeMethod('start', {'sampleRate': 44100});
+        final req = await client.getUrl(_cfg.deviceUri('/audio/pcm'));
+        req.headers.set('Authorization',
+            'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
+        final resp = await req.close();
+        if (resp.statusCode != 200) {
+          throw Exception('audio http ${resp.statusCode}');
+        }
+        failures = 0;
+        var carry = <int>[];
+        await for (final chunk
+            in resp.timeout(const Duration(seconds: 4))) {
+          if (!_audioOn || gen != _audioGen) break;
+          var bytes = chunk;
+          if (carry.isNotEmpty) {
+            bytes = [...carry, ...chunk];
+            carry = <int>[];
+          }
+          final rem = bytes.length % 4;
+          if (rem != 0) {
+            carry = bytes.sublist(bytes.length - rem);
+            bytes = bytes.sublist(0, bytes.length - rem);
+          }
+          if (bytes.isNotEmpty) {
+            await _audioChannel.invokeMethod('write', {'bytes': bytes});
+          }
+        }
+        if (_audioOn && gen == _audioGen) throw Exception('audio stream ended');
+      } catch (_) {
+        failures++;
+      } finally {
+        client.close(force: true);
+        if (_audioClient == client) _audioClient = null;
+      }
+      if (!_audioOn || gen != _audioGen || !mounted) break;
+      await Future.delayed(
+          Duration(milliseconds: failures > 6 ? 5000 : 800 * failures));
+    }
   }
 
   Future<void> _openMenu() async {

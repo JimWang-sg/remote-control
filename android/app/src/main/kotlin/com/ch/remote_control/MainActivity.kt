@@ -1,6 +1,9 @@
 package com.ch.remote_control
 
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.core.content.FileProvider
@@ -8,13 +11,78 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterFragmentActivity() {
     private val channelName = "com.ch.remote_control/install"
+    private val audioChannelName = "com.ch.remote_control/audio"
+
+    private var audioTrack: AudioTrack? = null
+    private val audioQueue = ArrayBlockingQueue<ByteArray>(24)
+    private val audioExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var audioRunning = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun startAudio(sampleRate: Int) {
+        stopAudio()
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minBuf * 2, sampleRate / 2))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        audioTrack = track
+        audioRunning = true
+        track.play()
+        audioExecutor.execute {
+            while (audioRunning) {
+                val chunk = try {
+                    audioQueue.take()
+                } catch (e: InterruptedException) {
+                    break
+                }
+                if (!audioRunning) break
+                try {
+                    track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+                } catch (e: Exception) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun stopAudio() {
+        audioRunning = false
+        audioQueue.clear()
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (e: Exception) {
+        }
+        audioTrack = null
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -45,5 +113,40 @@ class MainActivity : FlutterFragmentActivity() {
                     result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, audioChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        val rate = call.argument<Int>("sampleRate") ?: 44100
+                        try {
+                            startAudio(rate)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("audio_start_failed", e.message, null)
+                        }
+                    }
+                    "write" -> {
+                        val bytes = call.argument<ByteArray>("bytes")
+                        if (bytes != null && audioRunning) {
+                            // 队列满丢最旧的，贴回实时不积延迟
+                            while (!audioQueue.offer(bytes)) {
+                                audioQueue.poll()
+                            }
+                        }
+                        result.success(audioQueue.size)
+                    }
+                    "stop" -> {
+                        stopAudio()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onDestroy() {
+        stopAudio()
+        audioExecutor.shutdownNow()
+        super.onDestroy()
     }
 }
