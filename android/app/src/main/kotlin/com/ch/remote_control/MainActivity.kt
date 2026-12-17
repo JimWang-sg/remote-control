@@ -49,7 +49,7 @@ class MainActivity : FlutterFragmentActivity() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf * 2, sampleRate / 2))
+            .setBufferSizeInBytes(((maxOf(minBuf * 2, sampleRate / 2) + 3) / 4) * 4)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         audioTrack = track
