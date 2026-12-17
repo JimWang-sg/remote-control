@@ -42,8 +42,8 @@ Future<bool> biometricsAvailable() async {
 }
 
 const _players = <String, String>{
-  'webcodecs': 'WebCodecs（推荐，新系统）',
-  'mse': 'H264 Converter（兼容旧 WebView）',
+  'webcodecs': 'WebCodecs（低延迟，推荐）',
+  'mse': 'H264 Converter（兼容，触摸稳）',
   'broadway': 'Broadway.js（纯 JS 解码，最慢）',
   'tinyh264': 'Tiny H264（小体积）',
 };
@@ -906,11 +906,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           " return w + 'x' + h; })()";
       await _controller.runJavaScriptReturningResult(js);
     } catch (_) {}
-    // WebCodecs 在部分手机 WebView 上能出画面但收不到触摸事件，统一用 MSE（H264 Converter）
-    if (_cfg.player == 'webcodecs') {
-      _cfg.player = 'mse';
-      await widget.onConfigChanged(_cfg);
-    }
+    // WebCodecs 可选（低延迟）；不支持的 WebView 已在上面自动切 mse，
+    // 12 秒无画面也会由 _checkStreamHealth 兜底切回 mse。
     if (mounted) _loadStream();
   }
 
