@@ -64,6 +64,7 @@ class AppConfig {
   String maxSize; // 远程画面长边像素，0=不限制
   String bitRate; // 码率 kbps，0=默认
   String maxFps; // 最大帧率，0=默认
+  bool fingerprintVerified; // 初次打开验证过指纹后置 true，后续不再验证
 
   AppConfig({
     this.host = '192.168.0.181',
@@ -75,6 +76,7 @@ class AppConfig {
     this.maxSize = '0',
     this.bitRate = '12000',
     this.maxFps = '60',
+    this.fingerprintVerified = false,
   });
 
   String get baseUrl => 'http://$host:$port';
@@ -104,6 +106,7 @@ class AppConfig {
         'maxSize': maxSize,
         'bitRate': bitRate,
         'maxFps': maxFps,
+        'fingerprintVerified': fingerprintVerified,
       };
 
   factory AppConfig.fromJson(Map<String, dynamic> j) => AppConfig(
@@ -116,6 +119,7 @@ class AppConfig {
         maxSize: (j['maxSize'] ?? '0').toString(),
         bitRate: (j['bitRate'] ?? '12000').toString(),
         maxFps: (j['maxFps'] ?? '60').toString(),
+        fingerprintVerified: j['fingerprintVerified'] == true,
       );
 }
 
@@ -175,6 +179,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
   bool _lockEnabled = false;
   bool _locked = false;
   bool _authing = false;
+  bool _verifiedOnce = false; // 本次运行已验证（首次配置保存时写入标记）
 
   @override
   void initState() {
@@ -186,6 +191,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
         _cfg = c;
         _loading = false;
       });
+      if (c?.fingerprintVerified == true) return; // 已验证过，后续打开不再验指纹
       final can = await biometricsAvailable();
       if (!mounted) return;
       if (can) {
@@ -206,11 +212,9 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 只在初次打开时验证指纹，切后台/回前台都不再上锁
     if (!_lockEnabled) return;
-    if (state == AppLifecycleState.paused) {
-      // 切到后台就重新上锁
-      _locked = true;
-    } else if (state == AppLifecycleState.resumed && _locked && !_authing) {
+    if (state == AppLifecycleState.resumed && _locked && !_authing) {
       _unlock();
     }
   }
@@ -219,6 +223,15 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     if (_authing) return;
     setState(() => _authing = true);
     final ok = await biometricGate('验证指纹以打开远控');
+    if (!mounted) return;
+    if (ok) {
+      _verifiedOnce = true;
+      final cfg = _cfg;
+      if (cfg != null && !cfg.fingerprintVerified) {
+        cfg.fingerprintVerified = true;
+        await ConfigStore.save(cfg);
+      }
+    }
     if (!mounted) return;
     setState(() {
       _authing = false;
@@ -260,6 +273,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
         initial: AppConfig(),
         firstRun: true,
         onSaved: (c) async {
+          if (_verifiedOnce) c.fingerprintVerified = true;
           await ConfigStore.save(c);
           if (!mounted) return;
           setState(() => _cfg = c);
@@ -350,6 +364,7 @@ class _SetupPageState extends State<SetupPage> {
         maxSize: _maxSize.text.trim().isEmpty ? '0' : _maxSize.text.trim(),
         bitRate: _bitRate.text.trim().isEmpty ? '0' : _bitRate.text.trim(),
         maxFps: _maxFps.text.trim().isEmpty ? '0' : _maxFps.text.trim(),
+        fingerprintVerified: widget.initial.fingerprintVerified,
       );
 
   Future<void> _scan() async {
@@ -1205,9 +1220,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _openSettings() async {
-    final ok = await biometricGate('验证指纹后进入设置');
-    if (!ok) return;
-    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => SetupPage(
