@@ -65,6 +65,7 @@ class AppConfig {
   String bitRate; // 码率 kbps，0=默认
   String maxFps; // 最大帧率，0=默认
   bool fingerprintVerified; // 初次打开验证过指纹后置 true，后续不再验证
+  bool showControlButtons; // 显示原控制按键栏（音量键等），默认隐藏满屏
 
   AppConfig({
     this.host = '192.168.0.181',
@@ -77,6 +78,7 @@ class AppConfig {
     this.bitRate = '12000',
     this.maxFps = '60',
     this.fingerprintVerified = false,
+    this.showControlButtons = false,
   });
 
   String get baseUrl => 'http://$host:$port';
@@ -107,6 +109,7 @@ class AppConfig {
         'bitRate': bitRate,
         'maxFps': maxFps,
         'fingerprintVerified': fingerprintVerified,
+        'showControlButtons': showControlButtons,
       };
 
   factory AppConfig.fromJson(Map<String, dynamic> j) => AppConfig(
@@ -120,6 +123,7 @@ class AppConfig {
         bitRate: (j['bitRate'] ?? '12000').toString(),
         maxFps: (j['maxFps'] ?? '60').toString(),
         fingerprintVerified: j['fingerprintVerified'] == true,
+        showControlButtons: j['showControlButtons'] == true,
       );
 }
 
@@ -365,6 +369,7 @@ class _SetupPageState extends State<SetupPage> {
         bitRate: _bitRate.text.trim().isEmpty ? '0' : _bitRate.text.trim(),
         maxFps: _maxFps.text.trim().isEmpty ? '0' : _maxFps.text.trim(),
         fingerprintVerified: widget.initial.fingerprintVerified,
+        showControlButtons: widget.initial.showControlButtons,
       );
 
   Future<void> _scan() async {
@@ -833,6 +838,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               _injectAndOpenStream();
             } else {
               _injectTouchFix();
+              _applyControlButtons();
               if (_audioOn) _setAudio(true);
             }
           },
@@ -880,6 +886,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   }
 
   String? _adaptedSize;
+  String? _sessionPlayer; // 本次会话兜底播放器，不覆盖用户保存的选择
   double _bottomDragDy = 0;
   DateTime? _bottomDragStart;
 
@@ -927,24 +934,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   Future<void> _injectAndOpenStream() async {
     _bootstrapping = false;
     try {
-      // 先看 WebView 能不能真的解 H.264（有的 WebView 有 VideoDecoder 但 isConfigSupported 返回 false）
-      await _controller.runJavaScriptReturningResult(
-          "window.__vd='';"
-          "(function(){"
-          " if(typeof VideoDecoder!=='function'||typeof VideoDecoder.isConfigSupported!=='function'){window.__vd='mse';return;}"
-          " VideoDecoder.isConfigSupported({codec:'avc1.42E01E'})"
-          "  .then(function(s){window.__vd=(s&&s.supported)?'webcodecs':'mse';})"
-          "  .catch(function(){window.__vd='mse';});"
-          "})()");
-      await Future.delayed(const Duration(milliseconds: 400));
-      final raw = await _controller.runJavaScriptReturningResult("window.__vd||''");
-      final pick = raw.toString().replaceAll('"', '').trim();
-      if (pick == 'mse' && _cfg.player == 'webcodecs') {
-        _cfg.player = 'mse';
-        await widget.onConfigChanged(_cfg);
-      }
-    } catch (_) {}
-    try {
       final brKbps = int.tryParse(_cfg.bitRate) ?? 0;
       final fpsCfg = int.tryParse(_cfg.maxFps) ?? 0;
       final bitrate = (brKbps > 0 ? brKbps : 12000) * 1000;
@@ -962,8 +951,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           " return w + 'x' + h; })()";
       await _controller.runJavaScriptReturningResult(js);
     } catch (_) {}
-    // WebCodecs 可选（低延迟）；不支持的 WebView 已在上面自动切 mse，
-    // 12 秒无画面也会由 _checkStreamHealth 兜底切回 mse。
+    // 尊重用户播放器选择；WebCodecs 12 秒无画面只做本次会话兜底，不改保存的选择。
     if (mounted) _loadStream();
   }
 
@@ -976,12 +964,86 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   window.__rcTouchFix = true;
   try {
     var st = document.createElement('style');
-    st.textContent = '.control-buttons-list,.more-box{display:none!important}' +
+    st.textContent = 'body:not(.rc-show-controls) .control-buttons-list,body:not(.rc-show-controls) .more-box{display:none!important}' +
       'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important}' +
       '.device-view,.video{width:100vw!important;height:100dvh!important}' +
       '.video-layer,.touch-layer{width:100%!important;height:100%!important}';
     document.head.appendChild(st);
   } catch(e){}
+  // 设备列表页优化：中文、卡片、大按钮，隐藏不常用的代理/进程项
+  try {
+    var listCss = document.createElement('style');
+    listCss.textContent =
+      'body.list{background:#0b0f14!important;color:#e8eef5!important;font-family:sans-serif!important}' +
+      'body.list #devices{padding:12px!important;box-sizing:border-box}' +
+      'body.list .device{background:#161e28!important;border:1px solid #263242;border-radius:16px;padding:16px!important;margin:0 0 14px!important}' +
+      'body.list .device-name{font-size:20px!important;font-weight:700}' +
+      'body.list .device-serial{color:#8fa3b8!important;font-size:13px!important}' +
+      'body.list .device-version{color:#8fa3b8!important}' +
+      'body.list .desc-block{margin:6px 6px 0 0!important;border:none!important}' +
+      'body.list .server_pid,body.list .net_interface{display:none!important}' +
+      'body.list a{color:#7db4ff!important;text-decoration:none}' +
+      'body.list .rc-open{display:inline-block;background:#2f7cf6;color:#fff!important;padding:12px 18px;border-radius:12px;font-size:17px;font-weight:700;margin:8px 8px 0 0}' +
+      'body.list .rc-sub{display:inline-block;background:#223044;color:#cfe0f2!important;padding:9px 13px;border-radius:10px;font-size:14px;margin:8px 8px 0 0}' +
+      'body.list .rc-tool{display:inline-block;color:#8fa3b8!important;font-size:13px;margin:10px 12px 0 0}' +
+      'body.list .rc-badge{display:inline-block;background:#1d3a24;color:#7ee2a0;padding:2px 9px;border-radius:99px;font-size:12px;margin-left:8px;vertical-align:middle}' +
+      'body.list .rc-hint{color:#8fa3b8;font-size:14px;margin:2px 2px 14px;line-height:1.5}';
+    document.head.appendChild(listCss);
+    var rename = {
+      'shell': '终端', 'devtools': '开发工具', 'list files': '文件',
+      'Configure stream': '串流设置',
+      'H264 Converter': '打开画面（推荐）',
+      'WebCodecs': '打开画面（WebCodecs 低延迟）',
+      'Broadway.js': '软件解码（慢）',
+      'Tiny H264': '轻量解码'
+    };
+    function beautifyList(){
+      if (!document.body.classList.contains('list')) return;
+      document.querySelectorAll('a,button').forEach(function(el){
+        var t = (el.textContent || '').trim();
+        if (rename[t]) el.textContent = rename[t];
+        if (t === 'H264 Converter' || t === 'WebCodecs') el.className = 'rc-open';
+        else if (t === 'Broadway.js' || t === 'Tiny H264' || t === 'Configure stream') el.className = 'rc-sub';
+        else if (t === 'shell' || t === 'devtools' || t === 'list files') el.className = 'rc-tool';
+      });
+      document.querySelectorAll('.device').forEach(function(card){
+        var name = card.querySelector('.device-name');
+        var serial = card.querySelector('.device-serial');
+        if (name && serial && !card.querySelector('.rc-badge')) {
+          var badge = document.createElement('span');
+          badge.className = 'rc-badge';
+          if (serial.textContent.indexOf('emulator-') === 0) {
+            name.textContent = '模拟器副机';
+            badge.textContent = '常用';
+          } else {
+            badge.textContent = '测试机';
+          }
+          name.appendChild(badge);
+        }
+        var ver = card.querySelector('.device-version');
+        if (ver && ver.textContent.indexOf('Android') < 0) {
+          var rel = card.querySelector('.release-version');
+          if (rel) ver.innerHTML = 'Android ' + rel.textContent;
+        }
+      });
+      var title = document.querySelector('h1,h2,.title');
+      if (title && /Device Tracker/.test(title.textContent)) title.textContent = '设备列表';
+      if (!document.querySelector('.rc-hint')) {
+        var hint = document.createElement('div');
+        hint.className = 'rc-hint';
+        hint.textContent = '点「打开画面」进入远程控制。模拟器副机是常用设备，华为是测试机（USB 与 WiFi 是同一台）。';
+        var devices = document.querySelector('#devices');
+        if (devices) devices.insertBefore(hint, devices.firstChild);
+      }
+    }
+    beautifyList();
+    new MutationObserver(function(){ beautifyList(); })
+      .observe(document.body, { childList: true, subtree: true });
+  } catch(e){}
+  window.__rcControlButtons = function(show){
+    try { document.body.classList.toggle('rc-show-controls', !!show); return true; }
+    catch(e){ return false; }
+  };
   var host = '__HOST__';
   var sent = 0;
   function report(msg){
@@ -1217,8 +1279,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
 
   void _loadStream([String? player]) {
     _isList = false;
-    if (player != null) _cfg.player = player;
-    _controller.loadRequest(Uri.parse(_cfg.streamUrl()));
+    if (player != null) _sessionPlayer = player;
+    _controller.loadRequest(
+        Uri.parse(_cfg.streamUrl(_sessionPlayer ?? _cfg.player)));
     _watchdog?.cancel();
     _watchdog = Timer(const Duration(seconds: 12), _checkStreamHealth);
   }
@@ -1233,10 +1296,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           " const c=document.querySelector('canvas.video-layer');"
           " return (c && c.width>0)?'ok':'novideo';})()");
       final st = raw.toString().replaceAll('"', '').trim();
-      if (st == 'novideo' && _cfg.player == 'webcodecs') {
-        _cfg.player = 'mse';
-        await widget.onConfigChanged(_cfg);
-        if (mounted) _loadStream();
+      final effective = _sessionPlayer ?? _cfg.player;
+      if (st == 'novideo' && effective == 'webcodecs') {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('WebCodecs 12 秒无画面，本次切 H264 Converter（你的选择已保留）')));
+        _loadStream('mse');
       }
     } catch (_) {}
   }
@@ -1283,6 +1348,20 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     }
   }
 
+  /// 显示/隐藏原控制按键栏（音量/电源/返回/主页等），选择会记住
+  Future<void> _applyControlButtons() async {
+    try {
+      await _controller.runJavaScript(
+          "window.__rcControlButtons ? window.__rcControlButtons(${_cfg.showControlButtons}) : false");
+    } catch (_) {}
+  }
+
+  Future<void> _toggleControlButtons() async {
+    _cfg.showControlButtons = !_cfg.showControlButtons;
+    await widget.onConfigChanged(_cfg);
+    await _applyControlButtons();
+  }
+
   /// 开关本地播放被控设备的声音
   Future<void> _setAudio(bool on) async {
     setState(() => _audioOn = on);
@@ -1315,6 +1394,14 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               leading: Icon(_audioOn ? Icons.volume_up : Icons.volume_off),
               title: Text(_audioOn ? '声音：开' : '声音：关'),
               onTap: () => Navigator.pop(ctx, 'audio'),
+            ),
+            ListTile(
+              leading: Icon(_cfg.showControlButtons
+                  ? Icons.view_sidebar
+                  : Icons.view_sidebar_outlined),
+              title: Text(_cfg.showControlButtons ? '控制按键：开' : '控制按键：关'),
+              subtitle: const Text('音量/电源/返回/主页那一列'),
+              onTap: () => Navigator.pop(ctx, 'controls'),
             ),
             ListTile(
               leading: const Icon(Icons.refresh),
@@ -1369,6 +1456,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         _sendRemoteBack();
       case 'audio':
         _setAudio(!_audioOn);
+      case 'controls':
+        _toggleControlButtons();
       case 'reload':
         _isList ? _loadList() : _start();
       case 'list':
@@ -1443,7 +1532,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
             .toList(),
       ),
     );
-    if (picked == null || picked == _cfg.player) return;
+    if (picked == null) return;
+    _sessionPlayer = null;
+    if (picked == _cfg.player) {
+      _start();
+      return;
+    }
     setState(() => _cfg.player = picked);
     await widget.onConfigChanged(_cfg);
     _start();
