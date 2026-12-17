@@ -54,9 +54,17 @@ void main() {
   runApp(const RemoteApp());
 }
 
+/// 设备接口 HttpClient：自签证书只放行配置的主机
+HttpClient deviceHttpClient(String host, {int seconds = 6}) {
+  final c = HttpClient()..connectionTimeout = Duration(seconds: seconds);
+  c.badCertificateCallback = (cert, h, port) => h == host;
+  return c;
+}
+
 class AppConfig {
   String host;
   String port;
+  String scheme; // https（安全上下文，WebCodecs 可用）/ http（回退）
   String user;
   String pass;
   String udid;
@@ -69,7 +77,8 @@ class AppConfig {
 
   AppConfig({
     this.host = '192.168.0.181',
-    this.port = '8088',
+    this.port = '8443',
+    this.scheme = 'https',
     this.user = 'ch',
     this.pass = '',
     this.udid = 'emulator-5554',
@@ -81,7 +90,16 @@ class AppConfig {
     this.showControlButtons = false,
   });
 
-  String get baseUrl => 'http://$host:$port';
+  String get baseUrl => '$scheme://$host:$port';
+  bool get isHttps => scheme == 'https';
+
+  Uri deviceUri(String path, [Map<String, String>? q]) => Uri(
+        scheme: scheme,
+        host: host,
+        port: int.tryParse(port) ?? (isHttps ? 8443 : 8088),
+        path: '/device-api$path',
+        queryParameters: q,
+      );
 
   String streamUrl([String? playerOverride]) {
     final extra = StringBuffer();
@@ -94,13 +112,14 @@ class AppConfig {
     extra.write('&maxFps=${fps > 0 ? fps : 60}');
     return '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
         '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
-        '&ws=${Uri.encodeComponent('ws://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
+        '&ws=${Uri.encodeComponent('${isHttps ? 'wss' : 'ws'}://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
         '&fitToScreen=false$extra';
   }
 
   Map<String, dynamic> toJson() => {
         'host': host,
         'port': port,
+        'scheme': scheme,
         'user': user,
         'pass': pass,
         'udid': udid,
@@ -112,9 +131,14 @@ class AppConfig {
         'showControlButtons': showControlButtons,
       };
 
-  factory AppConfig.fromJson(Map<String, dynamic> j) => AppConfig(
+  factory AppConfig.fromJson(Map<String, dynamic> j) {
+    final rawScheme = (j['scheme'] ?? '').toString();
+    final rawPort = (j['port'] ?? '').toString();
+    final migrate = rawScheme.isEmpty; // 旧版只有 http/8088
+    return AppConfig(
         host: (j['host'] ?? '192.168.0.181').toString(),
-        port: (j['port'] ?? '8088').toString(),
+        port: migrate ? '8443' : (rawPort.isEmpty ? '8443' : rawPort),
+        scheme: migrate ? 'https' : rawScheme,
         user: (j['user'] ?? 'ch').toString(),
         pass: (j['pass'] ?? '').toString(),
         udid: (j['udid'] ?? 'emulator-5554').toString(),
@@ -124,7 +148,8 @@ class AppConfig {
         maxFps: (j['maxFps'] ?? '60').toString(),
         fingerprintVerified: j['fingerprintVerified'] == true,
         showControlButtons: j['showControlButtons'] == true,
-      );
+    );
+  }
 }
 
 class ConfigStore {
@@ -321,6 +346,7 @@ class _SetupPageState extends State<SetupPage> {
   late final TextEditingController _bitRate;
   late final TextEditingController _maxFps;
   late String _player;
+  late String _scheme;
   String? _testResult;
   bool _testing = false;
   final TextEditingController _devW = TextEditingController();
@@ -343,6 +369,7 @@ class _SetupPageState extends State<SetupPage> {
     _player = _players.containsKey(widget.initial.player)
         ? widget.initial.player
         : 'webcodecs';
+    _scheme = widget.initial.scheme;
   }
 
   @override
@@ -360,7 +387,10 @@ class _SetupPageState extends State<SetupPage> {
 
   AppConfig _buildConfig() => AppConfig(
         host: _host.text.trim(),
-        port: _port.text.trim().isEmpty ? '8088' : _port.text.trim(),
+        port: _port.text.trim().isEmpty
+            ? (_scheme == 'https' ? '8443' : '8088')
+            : _port.text.trim(),
+        scheme: _scheme,
         user: _user.text.trim(),
         pass: _pass.text,
         udid: _udid.text.trim(),
@@ -418,11 +448,10 @@ class _SetupPageState extends State<SetupPage> {
   }
 
   Future<Map<String, dynamic>> _deviceCall(String path, Map<String, String> q) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    final client = deviceHttpClient(_host.text.trim());
     try {
-      final port = _port.text.trim().isEmpty ? '8088' : _port.text.trim();
-      final uri = Uri.http('${_host.text.trim()}:$port', '/device-api$path',
-          {...q, 'udid': _udid.text.trim()});
+      final cfg = _buildConfig();
+      final uri = cfg.deviceUri(path, {...q, 'udid': _udid.text.trim()});
       final req = await client.postUrl(uri);
       req.headers.set('Authorization',
           'Basic ${base64Encode(utf8.encode('${_user.text.trim()}:${_pass.text}'))}');
@@ -480,7 +509,7 @@ class _SetupPageState extends State<SetupPage> {
       _testResult = null;
     });
     final c = _buildConfig();
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    final client = deviceHttpClient(c.host);
     try {
       final req = await client.getUrl(Uri.parse('${c.baseUrl}/'));
       req.headers.set(
@@ -610,6 +639,19 @@ class _SetupPageState extends State<SetupPage> {
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 12),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('HTTPS 安全连接'),
+            subtitle: const Text('WebCodecs 低延迟解码需要；关则用 http 回退'),
+            value: _scheme == 'https',
+            onChanged: (v) => setState(() {
+              _scheme = v ? 'https' : 'http';
+              if (_port.text.trim() == '8088' || _port.text.trim() == '8443') {
+                _port.text = v ? '8443' : '8088';
+              }
+            }),
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
@@ -850,6 +892,15 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               });
             }
           },
+          onSslAuthError: (error) {
+            final der = error.certificate?.data;
+            final certText = der == null ? "" : String.fromCharCodes(der);
+            if (_cfg.isHttps && certText.contains(_cfg.host)) {
+              error.proceed();
+            } else {
+              error.cancel();
+            }
+          },
           onHttpAuthRequest: (request) {
             request.onProceed(WebViewCredential(
               user: _cfg.user,
@@ -905,10 +956,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       if (h > 2800) h = 2800;
       final size = '1080x$h';
       if (_adaptedSize == size) return;
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      final client = deviceHttpClient(_cfg.host, seconds: 4);
       try {
-        final uri = Uri.http('${_cfg.host}:${_cfg.port}',
-            '/device-api/device/apply',
+        final uri = _cfg.deviceUri('/device/apply',
             {'udid': _cfg.udid, 'width': '1080', 'height': '$h'});
         final req = await client.postUrl(uri);
         req.headers.set('Authorization',
@@ -1323,10 +1373,10 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
 
   Future<bool> _sendRemoteKey(int code) async {
     if (_isList) return false;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    final client = deviceHttpClient(_cfg.host, seconds: 3);
     try {
-      final uri = Uri.http('${_cfg.host}:${_cfg.port}',
-          '/device-api/device/key', {'udid': _cfg.udid, 'code': '$code'});
+      final uri =
+          _cfg.deviceUri('/device/key', {'udid': _cfg.udid, 'code': '$code'});
       final req = await client.postUrl(uri);
       req.headers.set('Authorization',
           'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
@@ -1366,10 +1416,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   Future<void> _setAudio(bool on) async {
     setState(() => _audioOn = on);
     // 低延迟 PCM 经 nginx Basic 认证；旧 MP3 流作回退
-    final url = 'http://${_cfg.host}:${_cfg.port}/device-api/audio/pcm';
+    final url = '${_cfg.scheme}://${_cfg.host}:${_cfg.port}/device-api/audio/pcm';
     final auth =
         'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}';
-    final fallback = 'http://${_cfg.host}:8092/audio.mp3';
+    // https 页面不能混 http 回退流；http 模式才用旧 MP3
+    final fallback =
+        _cfg.isHttps ? '' : 'http://${_cfg.host}:8092/audio.mp3';
     try {
       await _controller.runJavaScript(
           "window.__rcAudioSet ? window.__rcAudioSet(${on ? 'true' : 'false'}, '$url', '$auth', '$fallback') : false");
@@ -1484,10 +1536,10 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
 
   /// 模拟模拟器指纹触摸（虚拟指纹 1），用于 Play 购物验证等黑屏指纹弹窗
   Future<void> _simulateFingerprint() async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    final client = deviceHttpClient(_cfg.host);
     try {
-      final uri = Uri.http('${_cfg.host}:${_cfg.port}',
-          '/device-api/device/fingerprint', {'udid': _cfg.udid, 'finger': '1'});
+      final uri = _cfg
+          .deviceUri('/device/fingerprint', {'udid': _cfg.udid, 'finger': '1'});
       final req = await client.postUrl(uri);
       req.headers.set('Authorization',
           'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
