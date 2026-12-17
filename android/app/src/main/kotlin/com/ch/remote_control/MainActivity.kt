@@ -31,8 +31,34 @@ class MainActivity : FlutterFragmentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    @Volatile private var writerStarted = false
+
+    private fun ensureWriter() {
+        if (writerStarted) return
+        writerStarted = true
+        audioExecutor.execute {
+            while (true) {
+                val chunk = try {
+                    audioQueue.take()
+                } catch (e: InterruptedException) {
+                    break
+                }
+                val track = audioTrack
+                if (!audioRunning || track == null) continue
+                try {
+                    val ret = track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+                    lastWriteRet = ret
+                    if (ret > 0) writtenBytes += ret else writeErrors++
+                } catch (e: Exception) {
+                    writeErrors++
+                }
+            }
+        }
+    }
+
     private fun startAudio(sampleRate: Int) {
         stopAudio()
+        ensureWriter()
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_STEREO,
@@ -59,23 +85,6 @@ class MainActivity : FlutterFragmentActivity() {
         audioRunning = true
         track.setVolume(1.0f)
         track.play()
-        audioExecutor.execute {
-            while (audioRunning) {
-                val chunk = try {
-                    audioQueue.take()
-                } catch (e: InterruptedException) {
-                    break
-                }
-                if (!audioRunning) break
-                try {
-                    val ret = track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                    lastWriteRet = ret
-                    if (ret > 0) writtenBytes += ret else writeErrors++
-                } catch (e: Exception) {
-                    break
-                }
-            }
-        }
     }
 
     private fun stopAudio() {

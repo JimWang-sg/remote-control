@@ -1496,7 +1496,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   Future<void> _openMenu() async {
     try {
       final st = await _audioChannel.invokeMethod('stats');
-      if (st != null) _audioStatus = '$_audioStatus\n$st';
+      if (st != null) _audioStatus = st.toString();
     } catch (_) {}
     final action = await showModalBottomSheet<String>(
       context: context,
