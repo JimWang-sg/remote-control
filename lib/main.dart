@@ -880,6 +880,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   }
 
   String? _adaptedSize;
+  double _bottomDragDy = 0;
+  DateTime? _bottomDragStart;
 
   /// 把模拟器分辨率适配到本机屏幕比例，画面满屏无黑边（宽固定 1080，密度不变）
   Future<void> _adaptRemoteScreen() async {
@@ -1213,12 +1215,18 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   /// 把系统返回（全屏下从侧边滑动）直接映射为远控设备的返回键，本机不执行返回。
   /// 优先走设备 API（adb keyevent），不依赖 WebView 里控制 WebSocket 是否已捕获；
   /// API 不通时再回退页面内 __rcBack。
-  Future<bool> _sendRemoteBack() async {
+  Future<bool> _sendRemoteBack() => _sendRemoteKey(4);
+
+  /// 底部上滑映射远程主页（慢滑停留则最近任务），本机不执行
+  Future<bool> _sendRemoteHome() => _sendRemoteKey(3);
+  Future<bool> _sendRemoteRecents() => _sendRemoteKey(187);
+
+  Future<bool> _sendRemoteKey(int code) async {
     if (_isList) return false;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     try {
       final uri = Uri.http('${_cfg.host}:${_cfg.port}',
-          '/device-api/device/back', {'udid': _cfg.udid});
+          '/device-api/device/key', {'udid': _cfg.udid, 'code': '$code'});
       final req = await client.postUrl(uri);
       req.headers.set('Authorization',
           'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
@@ -1230,6 +1238,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     } finally {
       client.close(force: true);
     }
+    if (code != 4) return false;
     try {
       final raw = await _controller.runJavaScriptReturningResult(
           "window.__rcBack ? window.__rcBack() : false");
@@ -1479,6 +1488,34 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                   ],
                 ),
               ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 30,
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onVerticalDragStart: (_) {
+                  _bottomDragDy = 0;
+                  _bottomDragStart = DateTime.now();
+                },
+                onVerticalDragUpdate: (d) => _bottomDragDy += d.delta.dy,
+                onVerticalDragEnd: (_) {
+                  final ms = _bottomDragStart == null
+                      ? 0
+                      : DateTime.now().difference(_bottomDragStart!).inMilliseconds;
+                  if (_bottomDragDy < -50) {
+                    if (ms >= 450) {
+                      _sendRemoteRecents();
+                    } else {
+                      _sendRemoteHome();
+                    }
+                  }
+                  _bottomDragDy = 0;
+                  _bottomDragStart = null;
+                },
+              ),
+            ),
             Positioned(
               top: 4,
               right: 4,
