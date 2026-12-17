@@ -1083,36 +1083,47 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   };
 
   // 本地播放被控设备的音频流：WebAudio 直播 PCM，小抖动缓冲压低延迟。
-  // 旧版用 <audio> 播 MP3，浏览器会缓冲数秒，是声音延迟的主因；失败时回退旧路。
+  // 旧版用 <audio> 播 MP3，浏览器会缓冲数秒；PCM 路断流/卡死会自动重连，
+  // 缓冲太深丢帧贴回实时，欠载重新蓄水，避免卡顿和长时间没声音。
   window.__rcAudioSet = function(on, url, auth, fallbackUrl){
+    var S = window.__rcAudioState;
     function stopAll(){
-      try { if (window.__rcAudioAbort) window.__rcAudioAbort.abort(); } catch(e){}
-      window.__rcAudioAbort = null;
-      try { if (window.__rcAudioCtx) window.__rcAudioCtx.close(); } catch(e){}
-      window.__rcAudioCtx = null;
+      if (S) {
+        S.enabled = false;
+        if (S.watchdog) clearInterval(S.watchdog);
+        try { if (S.ctrl) S.ctrl.abort(); } catch(e){}
+        try { if (S.ctx) S.ctx.close(); } catch(e){}
+      }
+      window.__rcAudioState = null;
       if (window.__rcAudio) { try { window.__rcAudio.pause(); window.__rcAudio.src = ''; } catch(e){} window.__rcAudio = null; }
-      window.__rcAudioUrl = null;
     }
     try {
       if (!on) { stopAll(); return false; }
-      if (window.__rcAudioUrl === url && window.__rcAudioCtx) return true;
+      if (S && S.enabled && S.url === url) {
+        if (S.ctx && S.ctx.state === 'suspended') S.ctx.resume();
+        return true;
+      }
       stopAll();
-      window.__rcAudioUrl = url;
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC || !window.fetch || !window.ReadableStream) throw new Error('no webaudio');
       var ctx = new AC({ latencyHint: 'interactive' });
-      window.__rcAudioCtx = ctx;
+      S = window.__rcAudioState = {
+        enabled: true, url: url, auth: auth, fallbackUrl: fallbackUrl,
+        ctx: ctx, ctrl: null, nextTime: 0, pending: new Uint8Array(0),
+        sources: [], lastByteAt: Date.now(), reconnects: 0, failures: 0,
+        watchdog: null, connecting: false
+      };
+      var stats = window.__rcAudioStats = { bytes: 0, chunks: 0, underruns: 0, drops: 0, reconnects: 0, bufferedMs: 0 };
       if (ctx.resume) ctx.resume();
-      var ctrl = new AbortController();
-      window.__rcAudioAbort = ctrl;
-      var stats = window.__rcAudioStats = { bytes: 0, chunks: 0, underruns: 0, resyncs: 0, bufferedMs: 0 };
-      var nextTime = 0;
-      var pending = new Uint8Array(0);
-      var sources = [];
-      var FRAME_BYTES = 3528; // 20ms @44100 立体声 s16le
+      var FRAME_BYTES = 10584; // 60ms @44100 立体声 s16le，聚合调度减少源数量
+      var TARGET = 0.18, MAX_LEAD = 0.45;
       function schedule(bytes){
         var n = Math.floor(bytes.length / 4);
         if (!n) return;
+        var now = ctx.currentTime;
+        var lead = S.nextTime - now;
+        if (lead > MAX_LEAD) { stats.drops++; return; } // 太深丢帧，不停已排队源
+        if (S.nextTime < now + 0.02) { S.nextTime = now + TARGET; stats.underruns++; }
         var buf = ctx.createBuffer(2, n, 44100);
         var l = buf.getChannelData(0), r = buf.getChannelData(1);
         var dv = new DataView(bytes.buffer, bytes.byteOffset, n * 4);
@@ -1120,58 +1131,82 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           l[i] = dv.getInt16(i * 4, true) / 32768;
           r[i] = dv.getInt16(i * 4 + 2, true) / 32768;
         }
-        var now = ctx.currentTime;
-        if (nextTime < now + 0.03) { nextTime = now + 0.09; stats.underruns++; }
-        if (nextTime > now + 0.35) {
-          // 缓冲太深就丢弃已排队音频，重新贴近实时
-          sources.forEach(function(src){ try { src.stop(); } catch(e){} });
-          sources = [];
-          nextTime = now + 0.09;
-          stats.resyncs++;
-        }
-        stats.bufferedMs = Math.round((nextTime - now) * 1000);
         var src = ctx.createBufferSource();
         src.buffer = buf;
+        // 时钟漂移微调：缓冲深稍加速、浅稍减速，避免周期性丢帧/欠载
+        src.playbackRate.value = lead > 0.30 ? 1.02 : (lead < 0.10 ? 0.98 : 1.0);
         src.connect(ctx.destination);
-        src.onended = function(){ var i = sources.indexOf(src); if (i >= 0) sources.splice(i, 1); };
-        sources.push(src);
-        src.start(nextTime);
-        nextTime += buf.duration;
+        src.onended = function(){ var i = S.sources.indexOf(src); if (i >= 0) S.sources.splice(i, 1); };
+        S.sources.push(src);
+        src.start(S.nextTime);
+        S.nextTime += buf.duration / src.playbackRate.value;
+        stats.bufferedMs = Math.round((S.nextTime - ctx.currentTime) * 1000);
       }
-      fetch(url, { headers: auth ? { 'Authorization': auth } : {}, cache: 'no-store', signal: ctrl.signal })
-        .then(function(resp){
-          if (!resp.ok || !resp.body) throw new Error('http ' + resp.status);
-          var reader = resp.body.getReader();
-          function pump(){
-            return reader.read().then(function(res){
-              if (res.done) return;
-              var chunk = res.value;
-              stats.bytes += chunk.length; stats.chunks++;
-              var merged = new Uint8Array(pending.length + chunk.length);
-              merged.set(pending); merged.set(chunk, pending.length);
-              var off = 0;
-              while (merged.length - off >= FRAME_BYTES) {
-                schedule(merged.subarray(off, off + FRAME_BYTES));
-                off += FRAME_BYTES;
-              }
-              pending = merged.slice(off);
-              return pump();
-            });
-          }
-          return pump();
-        })
-        .catch(function(e){
-          if (ctrl.signal.aborted) return;
-          // PCM 路失败回退旧 MP3 <audio>
-          try {
-            window.__rcAudio = new Audio(fallbackUrl);
-            window.__rcAudio.preload = 'none';
-            var p = window.__rcAudio.play();
-            if (p && p.catch) p.catch(function(){});
-          } catch(e2){}
-        });
+      function connect(){
+        if (!S.enabled || S.connecting) return;
+        S.connecting = true;
+        S.nextTime = 0;
+        S.pending = new Uint8Array(0);
+        S.lastByteAt = Date.now();
+        var ctrl = new AbortController();
+        S.ctrl = ctrl;
+        fetch(url, { headers: auth ? { 'Authorization': auth } : {}, cache: 'no-store', signal: ctrl.signal })
+          .then(function(resp){
+            if (!resp.ok || !resp.body) throw new Error('http ' + resp.status);
+            S.failures = 0;
+            var reader = resp.body.getReader();
+            function pump(){
+              return reader.read().then(function(res){
+                if (!S.enabled || ctrl.signal.aborted) return;
+                if (res.done) throw new Error('stream ended');
+                var chunk = res.value;
+                S.lastByteAt = Date.now();
+                stats.bytes += chunk.length; stats.chunks++;
+                var merged = new Uint8Array(S.pending.length + chunk.length);
+                merged.set(S.pending); merged.set(chunk, S.pending.length);
+                var off = 0;
+                while (merged.length - off >= FRAME_BYTES) {
+                  schedule(merged.subarray(off, off + FRAME_BYTES));
+                  off += FRAME_BYTES;
+                }
+                S.pending = merged.slice(off);
+                return pump();
+              });
+            }
+            return pump();
+          })
+          .catch(function(e){
+            S.connecting = false;
+            if (!S.enabled || ctrl.signal.aborted) return;
+            S.failures++;
+            stats.reconnects++;
+            var delay = Math.min(5000, 800 * S.failures);
+            setTimeout(connect, delay);
+          });
+      }
+      // 看门狗：AudioContext 被系统挂起就恢复；4 秒没数据就断开重连
+      S.watchdog = setInterval(function(){
+        if (!S.enabled) return;
+        if (ctx.state === 'suspended') { try { ctx.resume(); } catch(e){} }
+        if (!S.connecting && Date.now() - S.lastByteAt > 4000) {
+          stats.reconnects++;
+          try { if (S.ctrl) S.ctrl.abort(); } catch(e){}
+          S.connecting = false;
+          connect();
+        }
+      }, 1000);
+      connect();
       return true;
-    } catch(e){ return false; }
+    } catch(e){
+      // WebAudio 不可用才回退旧 MP3
+      try {
+        window.__rcAudio = new Audio(fallbackUrl);
+        window.__rcAudio.preload = 'none';
+        var p = window.__rcAudio.play();
+        if (p && p.catch) p.catch(function(){});
+        return true;
+      } catch(e2){ return false; }
+    }
   };
 })();
 """.replaceAll('__HOST__', _cfg.host);
