@@ -879,10 +879,46 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     }
   }
 
+  String? _adaptedSize;
+
+  /// 把模拟器分辨率适配到本机屏幕比例，画面满屏无黑边（宽固定 1080，密度不变）
+  Future<void> _adaptRemoteScreen() async {
+    if (!_cfg.udid.startsWith('emulator-')) return;
+    try {
+      final view = WidgetsBinding.instance.platformDispatcher.views.first;
+      final ps = view.physicalSize;
+      if (ps.width <= 0 || ps.height <= 0) return;
+      final pw = ps.width < ps.height ? ps.width : ps.height;
+      final ph = ps.width < ps.height ? ps.height : ps.width;
+      var h = (1080 * ph / pw).round();
+      h -= h % 2;
+      if (h < 1600) h = 1600;
+      if (h > 2800) h = 2800;
+      final size = '1080x$h';
+      if (_adaptedSize == size) return;
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      try {
+        final uri = Uri.http('${_cfg.host}:${_cfg.port}',
+            '/device-api/device/apply',
+            {'udid': _cfg.udid, 'width': '1080', 'height': '$h'});
+        final req = await client.postUrl(uri);
+        req.headers.set('Authorization',
+            'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
+        final resp = await req.close();
+        await resp.drain<void>();
+        if (resp.statusCode == 200) _adaptedSize = size;
+      } finally {
+        client.close(force: true);
+      }
+    } catch (_) {}
+  }
+
   /// 先打开站点首页（同源）把画质设置写进 localStorage，再进入串流页
-  void _start() {
+  void _start() async {
     _isList = false;
     _bootstrapping = true;
+    await _adaptRemoteScreen();
+    if (!mounted) return;
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
   }
 
@@ -915,7 +951,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           " const dpr = window.devicePixelRatio || 3;"
           " const cb = document.querySelector('.control-buttons-list');"
           " const cw = cb ? cb.clientWidth : 52;"
-          " const w = Math.floor((innerWidth - cw) * dpr / 8) * 8;"
+          " const w = Math.floor(innerWidth * dpr / 8) * 8;"
           " const h = Math.floor(innerHeight * dpr / 8) * 8;"
           " const s = JSON.stringify({bitrate: $bitrate, maxFps: $maxFps, iFrameInterval: 5, bounds: {width: w, height: h}});"
           " const u = '${_cfg.udid}';"
@@ -1036,19 +1072,94 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     return false;
   };
 
-  // 本地播放被控设备的音频流
-  window.__rcAudioSet = function(on, url){
+  // 本地播放被控设备的音频流：WebAudio 直播 PCM，小抖动缓冲压低延迟。
+  // 旧版用 <audio> 播 MP3，浏览器会缓冲数秒，是声音延迟的主因；失败时回退旧路。
+  window.__rcAudioSet = function(on, url, auth, fallbackUrl){
+    function stopAll(){
+      try { if (window.__rcAudioAbort) window.__rcAudioAbort.abort(); } catch(e){}
+      window.__rcAudioAbort = null;
+      try { if (window.__rcAudioCtx) window.__rcAudioCtx.close(); } catch(e){}
+      window.__rcAudioCtx = null;
+      if (window.__rcAudio) { try { window.__rcAudio.pause(); window.__rcAudio.src = ''; } catch(e){} window.__rcAudio = null; }
+      window.__rcAudioUrl = null;
+    }
     try {
-      if (!on) {
-        if (window.__rcAudio) { window.__rcAudio.pause(); window.__rcAudio.src = ''; window.__rcAudio = null; }
-        return false;
+      if (!on) { stopAll(); return false; }
+      if (window.__rcAudioUrl === url && window.__rcAudioCtx) return true;
+      stopAll();
+      window.__rcAudioUrl = url;
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC || !window.fetch || !window.ReadableStream) throw new Error('no webaudio');
+      var ctx = new AC({ latencyHint: 'interactive' });
+      window.__rcAudioCtx = ctx;
+      if (ctx.resume) ctx.resume();
+      var ctrl = new AbortController();
+      window.__rcAudioAbort = ctrl;
+      var stats = window.__rcAudioStats = { bytes: 0, chunks: 0, underruns: 0, resyncs: 0, bufferedMs: 0 };
+      var nextTime = 0;
+      var pending = new Uint8Array(0);
+      var sources = [];
+      var FRAME_BYTES = 3528; // 20ms @44100 立体声 s16le
+      function schedule(bytes){
+        var n = Math.floor(bytes.length / 4);
+        if (!n) return;
+        var buf = ctx.createBuffer(2, n, 44100);
+        var l = buf.getChannelData(0), r = buf.getChannelData(1);
+        var dv = new DataView(bytes.buffer, bytes.byteOffset, n * 4);
+        for (var i = 0; i < n; i++) {
+          l[i] = dv.getInt16(i * 4, true) / 32768;
+          r[i] = dv.getInt16(i * 4 + 2, true) / 32768;
+        }
+        var now = ctx.currentTime;
+        if (nextTime < now + 0.03) { nextTime = now + 0.09; stats.underruns++; }
+        if (nextTime > now + 0.35) {
+          // 缓冲太深就丢弃已排队音频，重新贴近实时
+          sources.forEach(function(src){ try { src.stop(); } catch(e){} });
+          sources = [];
+          nextTime = now + 0.09;
+          stats.resyncs++;
+        }
+        stats.bufferedMs = Math.round((nextTime - now) * 1000);
+        var src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.onended = function(){ var i = sources.indexOf(src); if (i >= 0) sources.splice(i, 1); };
+        sources.push(src);
+        src.start(nextTime);
+        nextTime += buf.duration;
       }
-      if (!window.__rcAudio || window.__rcAudio.src !== url) {
-        window.__rcAudio = new Audio(url);
-        window.__rcAudio.preload = 'none';
-      }
-      var p = window.__rcAudio.play();
-      if (p && p.catch) p.catch(function(){});
+      fetch(url, { headers: auth ? { 'Authorization': auth } : {}, cache: 'no-store', signal: ctrl.signal })
+        .then(function(resp){
+          if (!resp.ok || !resp.body) throw new Error('http ' + resp.status);
+          var reader = resp.body.getReader();
+          function pump(){
+            return reader.read().then(function(res){
+              if (res.done) return;
+              var chunk = res.value;
+              stats.bytes += chunk.length; stats.chunks++;
+              var merged = new Uint8Array(pending.length + chunk.length);
+              merged.set(pending); merged.set(chunk, pending.length);
+              var off = 0;
+              while (merged.length - off >= FRAME_BYTES) {
+                schedule(merged.subarray(off, off + FRAME_BYTES));
+                off += FRAME_BYTES;
+              }
+              pending = merged.slice(off);
+              return pump();
+            });
+          }
+          return pump();
+        })
+        .catch(function(e){
+          if (ctrl.signal.aborted) return;
+          // PCM 路失败回退旧 MP3 <audio>
+          try {
+            window.__rcAudio = new Audio(fallbackUrl);
+            window.__rcAudio.preload = 'none';
+            var p = window.__rcAudio.play();
+            if (p && p.catch) p.catch(function(){});
+          } catch(e2){}
+        });
       return true;
     } catch(e){ return false; }
   };
@@ -1091,9 +1202,26 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
   }
 
-  /// 把系统返回（全屏下从侧边滑动）转发为远控设备的返回键
+  /// 把系统返回（全屏下从侧边滑动）直接映射为远控设备的返回键，本机不执行返回。
+  /// 优先走设备 API（adb keyevent），不依赖 WebView 里控制 WebSocket 是否已捕获；
+  /// API 不通时再回退页面内 __rcBack。
   Future<bool> _sendRemoteBack() async {
     if (_isList) return false;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final uri = Uri.http('${_cfg.host}:${_cfg.port}',
+          '/device-api/device/back', {'udid': _cfg.udid});
+      final req = await client.postUrl(uri);
+      req.headers.set('Authorization',
+          'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      final r = jsonDecode(body) as Map<String, dynamic>;
+      if (r['ok'] == true) return true;
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
     try {
       final raw = await _controller.runJavaScriptReturningResult(
           "window.__rcBack ? window.__rcBack() : false");
@@ -1106,10 +1234,14 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   /// 开关本地播放被控设备的声音
   Future<void> _setAudio(bool on) async {
     setState(() => _audioOn = on);
-    final url = 'http://${_cfg.host}:8092/audio.mp3';
+    // 低延迟 PCM 经 nginx Basic 认证；旧 MP3 流作回退
+    final url = 'http://${_cfg.host}:${_cfg.port}/device-api/audio/pcm';
+    final auth =
+        'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}';
+    final fallback = 'http://${_cfg.host}:8092/audio.mp3';
     try {
       await _controller.runJavaScript(
-          "window.__rcAudioSet ? window.__rcAudioSet(${on ? 'true' : 'false'}, '$url') : false");
+          "window.__rcAudioSet ? window.__rcAudioSet(${on ? 'true' : 'false'}, '$url', '$auth', '$fallback') : false");
     } catch (_) {}
   }
 
