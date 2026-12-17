@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -846,6 +847,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _isList = false;
   bool _audioOn = true;
   bool _audioRunning = false;
+  String _audioStatus = '未启动';
   int _audioGen = 0;
   HttpClient? _audioClient;
   static const _audioChannel = MethodChannel('com.ch.remote_control/audio');
@@ -983,6 +985,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   void _start() async {
     _isList = false;
     _bootstrapping = true;
+    if (_audioOn) _setAudio(true);
     await _adaptRemoteScreen();
     if (!mounted) return;
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
@@ -1456,6 +1459,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           throw Exception('audio http ${resp.statusCode}');
         }
         failures = 0;
+        _audioStatus = '播放中';
         var carry = <int>[];
         await for (final chunk
             in resp.timeout(const Duration(seconds: 4))) {
@@ -1471,12 +1475,13 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
             bytes = bytes.sublist(0, bytes.length - rem);
           }
           if (bytes.isNotEmpty) {
-            await _audioChannel.invokeMethod('write', {'bytes': bytes});
+            await _audioChannel.invokeMethod('write', {'bytes': Uint8List.fromList(bytes)});
           }
         }
         if (_audioOn && gen == _audioGen) throw Exception('audio stream ended');
-      } catch (_) {
+      } catch (e) {
         failures++;
+        _audioStatus = '连接失败重试中：$e';
       } finally {
         client.close(force: true);
         if (_audioClient == client) _audioClient = null;
@@ -1505,6 +1510,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
             ListTile(
               leading: Icon(_audioOn ? Icons.volume_up : Icons.volume_off),
               title: Text(_audioOn ? '声音：开' : '声音：关'),
+              subtitle: Text(_audioStatus),
               onTap: () => Navigator.pop(ctx, 'audio'),
             ),
             ListTile(
