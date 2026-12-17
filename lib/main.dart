@@ -415,9 +415,12 @@ class _SetupPageState extends State<SetupPage> {
   Future<Map<String, dynamic>> _deviceCall(String path, Map<String, String> q) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
-      final uri = Uri.http('${_host.text.trim()}:8093', path,
+      final port = _port.text.trim().isEmpty ? '8088' : _port.text.trim();
+      final uri = Uri.http('${_host.text.trim()}:$port', '/device-api$path',
           {...q, 'udid': _udid.text.trim()});
       final req = await client.postUrl(uri);
+      req.headers.set('Authorization',
+          'Basic ${base64Encode(utf8.encode('${_user.text.trim()}:${_pass.text}'))}');
       final resp = await req.close();
       final body = await resp.transform(utf8.decoder).join();
       return jsonDecode(body) as Map<String, dynamic>;
@@ -1144,6 +1147,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               onTap: () => Navigator.pop(ctx, 'player'),
             ),
             ListTile(
+              leading: const Icon(Icons.fingerprint),
+              title: const Text('模拟指纹'),
+              subtitle: const Text('弹出指纹验证时点这个'),
+              onTap: () => Navigator.pop(ctx, 'fingerprint'),
+            ),
+            ListTile(
               leading: const Icon(Icons.settings),
               title: const Text('设置'),
               onTap: () => Navigator.pop(ctx, 'settings'),
@@ -1178,6 +1187,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         }
       case 'player':
         _choosePlayer();
+      case 'fingerprint':
+        _simulateFingerprint();
       case 'settings':
         _openSettings();
       case 'about':
@@ -1186,6 +1197,32 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         );
       case 'exit':
         SystemNavigator.pop();
+    }
+  }
+
+  /// 模拟模拟器指纹触摸（虚拟指纹 1），用于 Play 购物验证等黑屏指纹弹窗
+  Future<void> _simulateFingerprint() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final uri = Uri.http('${_cfg.host}:${_cfg.port}',
+          '/device-api/device/fingerprint', {'udid': _cfg.udid, 'finger': '1'});
+      final req = await client.postUrl(uri);
+      req.headers.set('Authorization',
+          'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      final r = jsonDecode(body) as Map<String, dynamic>;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(r['ok'] == true
+              ? '已模拟指纹'
+              : '模拟指纹失败：${r['error'] ?? r['err'] ?? resp.statusCode}')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('模拟指纹失败：$e')));
+    } finally {
+      client.close(force: true);
     }
   }
 
