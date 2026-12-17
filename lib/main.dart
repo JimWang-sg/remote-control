@@ -73,8 +73,8 @@ class AppConfig {
     this.udid = 'emulator-5554',
     this.player = 'webcodecs',
     this.maxSize = '0',
-    this.bitRate = '0',
-    this.maxFps = '0',
+    this.bitRate = '12000',
+    this.maxFps = '60',
   });
 
   String get baseUrl => 'http://$host:$port';
@@ -85,8 +85,9 @@ class AppConfig {
     final br = int.tryParse(bitRate) ?? 0;
     final fps = int.tryParse(maxFps) ?? 0;
     if (ms > 0) extra.write('&maxSize=$ms');
-    if (br > 0) extra.write('&bitRate=${br * 1000}');
-    if (fps > 0) extra.write('&maxFps=$fps');
+    // 0=真机感默认：12 Mbps + 60fps（旧默认 6 Mbps/30fps，滑动发糊发涩）
+    extra.write('&bitRate=${(br > 0 ? br : 12000) * 1000}');
+    extra.write('&maxFps=${fps > 0 ? fps : 60}');
     return '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
         '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
         '&ws=${Uri.encodeComponent('ws://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
@@ -113,8 +114,8 @@ class AppConfig {
         udid: (j['udid'] ?? 'emulator-5554').toString(),
         player: (j['player'] ?? 'webcodecs').toString(),
         maxSize: (j['maxSize'] ?? '0').toString(),
-        bitRate: (j['bitRate'] ?? '0').toString(),
-        maxFps: (j['maxFps'] ?? '0').toString(),
+        bitRate: (j['bitRate'] ?? '12000').toString(),
+        maxFps: (j['maxFps'] ?? '60').toString(),
       );
 }
 
@@ -568,7 +569,7 @@ class _SetupPageState extends State<SetupPage> {
                   keyboardType: TextInputType.number,
                   decoration: const InputDecoration(
                     labelText: '码率 kbps',
-                    hintText: '0=默认',
+                    hintText: '0=12000',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -580,7 +581,7 @@ class _SetupPageState extends State<SetupPage> {
                   keyboardType: TextInputType.number,
                   decoration: const InputDecoration(
                     labelText: '帧率',
-                    hintText: '0=默认',
+                    hintText: '0=60',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -783,9 +784,10 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   AppLifecycleState? _lastLifecycle;
   Timer? _watchdog;
 
-  // 画质：1080 宽上限 + 6 Mbps + 30fps（ws-scrcpy 默认只有 480px/0.5Mbps，放大后会糊）
+  // 画质默认：12 Mbps + 60fps（ws-scrcpy 默认只有 480px/0.5Mbps，放大后会糊；
+  // 旧版 6 Mbps/30fps 在 1080x2400 上滑动明显发涩）
   static const _videoSettings =
-      '{"bitrate":6000000,"maxFps":30,"iFrameInterval":10,"bounds":{"width":1080,"height":2400}}';
+      '{"bitrate":12000000,"maxFps":60,"iFrameInterval":5,"bounds":{"width":1080,"height":2400}}';
 
   @override
   void initState() {
@@ -887,13 +889,17 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       }
     } catch (_) {}
     try {
+      final brKbps = int.tryParse(_cfg.bitRate) ?? 0;
+      final fpsCfg = int.tryParse(_cfg.maxFps) ?? 0;
+      final bitrate = (brKbps > 0 ? brKbps : 12000) * 1000;
+      final maxFps = fpsCfg > 0 ? fpsCfg : 60;
       final js = "(() => {"
           " const dpr = window.devicePixelRatio || 3;"
           " const cb = document.querySelector('.control-buttons-list');"
           " const cw = cb ? cb.clientWidth : 52;"
           " const w = Math.floor((innerWidth - cw) * dpr / 8) * 8;"
           " const h = Math.floor(innerHeight * dpr / 8) * 8;"
-          " const s = JSON.stringify({bitrate: 6000000, maxFps: 30, iFrameInterval: 10, bounds: {width: w, height: h}});"
+          " const s = JSON.stringify({bitrate: $bitrate, maxFps: $maxFps, iFrameInterval: 5, bounds: {width: w, height: h}});"
           " const u = '${_cfg.udid}';"
           " ['WebCodecsPlayer','MseDecoder','BroadwayDecoder','Tinyh264Decoder']"
           " .forEach(p => localStorage.setItem(p + ':' + u + ':' + innerWidth + 'x' + innerHeight, s));"
