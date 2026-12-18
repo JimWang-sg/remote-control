@@ -1446,7 +1446,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       _audioClient = client;
       try {
         await _audioChannel.invokeMethod('start', {'sampleRate': 44100});
-        final req = await client.getUrl(_cfg.deviceUri('/audio/pcm'));
+        final req = await client.getUrl(
+            _cfg.deviceUri('/audio/pcm', {'udid': _cfg.udid}));
         req.headers.set('Authorization',
             'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
         final resp = await req.close();
@@ -1568,7 +1569,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       case 'reload':
         _isList ? _loadList() : _start();
       case 'close':
-        Navigator.of(context).maybePop();
+        // PopScope(canPop:false) 会把 maybePop 拦掉（转成远程返回键），这里必须强制 pop
+        Navigator.of(context).pop();
       case 'settings':
         _openSettings();
       case 'about':
