@@ -1509,7 +1509,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
             ListTile(
               leading: Icon(_audioOn ? Icons.volume_up : Icons.volume_off),
               title: Text(_audioOn ? '声音：开' : '声音：关'),
-              subtitle: Text(_audioStatus),
               onLongPress: () async { try { await _audioChannel.invokeMethod('testTone'); } catch (_) {} },
               onTap: () => Navigator.pop(ctx, 'audio'),
             ),
@@ -1527,20 +1526,10 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               onTap: () => Navigator.pop(ctx, 'reload'),
             ),
             ListTile(
-              leading: const Icon(Icons.devices),
-              title: Text(_isList ? '返回串流画面' : '设备列表'),
-              onTap: () => Navigator.pop(ctx, 'list'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.videocam),
-              title: const Text('切换播放器'),
-              onTap: () => Navigator.pop(ctx, 'player'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.fingerprint),
-              title: const Text('模拟指纹'),
-              subtitle: const Text('弹出指纹验证时点这个'),
-              onTap: () => Navigator.pop(ctx, 'fingerprint'),
+              leading: const Icon(Icons.close),
+              title: const Text('关闭画面'),
+              subtitle: const Text('停止串流，返回设备列表'),
+              onTap: () => Navigator.pop(ctx, 'close'),
             ),
             ListTile(
               leading: const Icon(Icons.settings),
@@ -1578,16 +1567,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         _toggleControlButtons();
       case 'reload':
         _isList ? _loadList() : _start();
-      case 'list':
-        if (_isList) {
-          _loadStream();
-        } else {
-          _loadList();
-        }
-      case 'player':
-        _choosePlayer();
-      case 'fingerprint':
-        _simulateFingerprint();
+      case 'close':
+        Navigator.of(context).maybePop();
       case 'settings':
         _openSettings();
       case 'about':
