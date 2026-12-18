@@ -79,4 +79,33 @@ void main() {
       expect(d.id, '3');
     });
   });
+
+  group('mergeImportedDevices', () {
+    test('按 id 与 网关+UDID 去重合并，丢弃缺字段条目', () {
+      final existing = [
+        AppConfig(id: 'a', host: '192.168.0.181', port: '8443', udid: 'U1', user: 'ch', pass: 'p'),
+      ];
+      final merged = mergeImportedDevices(existing, {
+        'version': 1,
+        'devices': [
+          {'id': 'a', 'host': '192.168.0.181', 'port': '8443', 'udid': 'U1', 'name': '改名'},
+          {'id': '', 'host': '192.168.0.181', 'port': '8443', 'udid': 'U2', 'name': '新设备'},
+          {'id': 'x', 'host': '192.168.0.181', 'udid': 'U1', 'name': '同网关同UDID'},
+          {'id': 'y', 'host': '', 'udid': 'U3'},
+        ],
+      });
+      expect(merged.length, 2);
+      // 第 3 条同网关同 UDID 的条目按「后者覆盖」覆盖了前面改名的条目
+      expect(merged[0].name, '同网关同UDID');
+      expect(merged[1].udid, 'U2');
+      expect(merged[1].id.isNotEmpty, isTrue);
+    });
+
+    test('空/非法输入不崩溃', () {
+      final existing = [AppConfig(id: 'a', host: 'h', port: '8443', udid: 'U', user: 'ch', pass: 'p')];
+      expect(mergeImportedDevices(existing, null).length, 1);
+      expect(mergeImportedDevices(existing, {'devices': 'oops'}).length, 1);
+      expect(mergeImportedDevices(existing, [1, 'x']).length, 1);
+    });
+  });
 }

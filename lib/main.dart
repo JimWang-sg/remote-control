@@ -290,6 +290,28 @@ Future<void> _savePref(String key, Object? value) async {
   } catch (_) {}
 }
 
+/// 把导入的 JSON（{'devices': [...]} 或直接 [...]）合并进现有列表：
+/// 按 id 或 网关+UDID 去重（后者覆盖前者），缺 host/udid 的条目丢弃。
+List<AppConfig> mergeImportedDevices(List<AppConfig> existing, Object? decoded) {
+  final raw = decoded is Map
+      ? (decoded['devices'] is List ? decoded['devices'] as List : const [])
+      : (decoded is List ? decoded : const []);
+  final list = [...existing];
+  for (final e in raw.whereType<Map>()) {
+    final c = AppConfig.fromJson(Map<String, dynamic>.from(e));
+    if (c.host.isEmpty || c.udid.isEmpty) continue;
+    if (c.id.isEmpty) c.id = DeviceStore.newId();
+    final i = list.indexWhere(
+        (x) => x.id == c.id || (x.host == c.host && x.udid == c.udid));
+    if (i >= 0) {
+      list[i] = c;
+    } else {
+      list.add(c);
+    }
+  }
+  return list;
+}
+
 class RemoteApp extends StatelessWidget {
   const RemoteApp({super.key});
 
@@ -1057,9 +1079,13 @@ class _ScanPageState extends State<ScanPage> {
 
 class ViewerPage extends StatefulWidget {
   const ViewerPage(
-      {super.key, required this.config, required this.onConfigChanged});
+      {super.key,
+      required this.config,
+      required this.onConfigChanged,
+      this.devices = const []});
 
   final AppConfig config;
+  final List<AppConfig> devices;
   final Future<void> Function(AppConfig) onConfigChanged;
 
   @override
@@ -1123,7 +1149,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           },
           onHttpError: (e) {
             final code = e.response?.statusCode ?? 0;
-            if (code <= 0 || !mounted) return;
+            if (code <= 0 || !mounted || _bootstrapping) return;
             setState(() {
               _loading = false;
               _error = code == 401
@@ -1231,6 +1257,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     _bootstrapping = true;
     await _adaptRemoteScreen();
     if (!mounted) return;
+    // 注意：不能跳过 ws-scrcpy 首页直接进流（实测 blank.html 引导会黑屏，首页脚本有初始化）
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
   }
 
@@ -1729,6 +1756,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   void _loadList() {
     _isList = true;
     _bootstrapping = false;
+    // 注意：不能跳过 ws-scrcpy 首页直接进流（实测 blank.html 引导会黑屏，首页脚本有初始化）
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
   }
 
@@ -1828,6 +1856,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                 Expanded(
                   child: _quickKey(ctx, Icons.apps, '最近任务', 'recents'),
                 ),
+                Expanded(
+                  child: _quickKey(ctx, Icons.swap_horiz, '切换', 'switch'),
+                ),
               ],
             ),
             ListTile(
@@ -1846,8 +1877,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               leading: Icon(_cfg.showControlButtons
                   ? Icons.view_sidebar
                   : Icons.view_sidebar_outlined),
-              title: Text(_cfg.showControlButtons ? '控制按键：开' : '控制按键：关'),
-              subtitle: const Text('音量/电源/返回/主页那一列'),
+              title: Text(_cfg.showControlButtons ? '被控端按键栏：开' : '被控端按键栏：关'),
+              subtitle: const Text('被控端右侧 音量/电源 那一列'),
               onTap: () => Navigator.pop(ctx, 'controls'),
             ),
             ListTile(
@@ -1890,9 +1921,64 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         _toggleOrientation();
       case 'reload':
         _isList ? _loadList() : _start();
+      case 'switch':
+        _pickDeviceToSwitch();
       case 'close':
         // PopScope(canPop:false) 会把 maybePop 拦掉（转成远程返回键），这里必须强制 pop
         Navigator.of(context).pop();
+    }
+  }
+
+  /// 列出其它设备，选中后把该配置作为 pop 结果返回给首页，由首页重新打开串流页
+  Future<void> _pickDeviceToSwitch() async {
+    final others =
+        widget.devices.where((d) => d.id != _cfg.id).toList(growable: false);
+    if (others.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('没有其它设备可切换')));
+      }
+      return;
+    }
+    final picked = await showDialog<AppConfig>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('切换到'),
+        children: [
+          for (final d in others)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, d),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    const Icon(Icons.smartphone, size: 20),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(d.displayName,
+                              style: const TextStyle(fontSize: 15)),
+                          Text(d.udid,
+                              style: const TextStyle(
+                                  fontSize: 11, color: Colors.white54)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (picked != null && mounted) {
+      Navigator.of(context).pop(picked);
     }
   }
 
@@ -2330,6 +2416,8 @@ class DeviceListPage extends StatefulWidget {
 class _DeviceListPageState extends State<DeviceListPage>
     with WidgetsBindingObserver {
   final Map<String, String> _states = {}; // device.id -> device/offline/unreachable
+  final Map<String, int> _lastUsed = {}; // device.id -> epoch ms
+  bool _hintSeen = true;
   Timer? _timer;
   bool _checking = false;
 
@@ -2338,8 +2426,24 @@ class _DeviceListPageState extends State<DeviceListPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    _loadUiPrefs();
     _refresh();
     _startTimer();
+  }
+
+  Future<void> _loadUiPrefs() async {
+    final prefs = await _loadPrefs();
+    if (!mounted) return;
+    final raw = prefs['last_used'];
+    setState(() {
+      _hintSeen = prefs['hint_seen'] == true;
+      if (raw is Map) {
+        raw.forEach((k, v) {
+          final ms = int.tryParse('$v');
+          if (ms != null) _lastUsed['$k'] = ms;
+        });
+      }
+    });
   }
 
   void _startTimer() {
@@ -2484,12 +2588,17 @@ class _DeviceListPageState extends State<DeviceListPage>
     if (mounted) _refresh();
   }
 
-  void _openViewer(AppConfig d) {
+  Future<void> _openViewer(AppConfig first) async {
+    var d = first;
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    Navigator.of(context)
-        .push(MaterialPageRoute(
+    while (true) {
+      await _touchLastUsed(d.id);
+      if (!mounted) break;
+      final next = await Navigator.of(context).push<AppConfig>(
+        MaterialPageRoute(
           builder: (_) => ViewerPage(
             config: AppConfig.fromJson(d.toJson()),
+            devices: widget.devices,
             onConfigChanged: (c) async {
               final list = [...widget.devices];
               final i = list.indexWhere((e) => e.id == c.id);
@@ -2499,13 +2608,41 @@ class _DeviceListPageState extends State<DeviceListPage>
               }
             },
           ),
-        ))
-        .then((_) {
-      if (mounted) {
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-        _refresh();
-      }
-    });
+        ),
+      );
+      if (next == null || !mounted) break;
+      d = next;
+    }
+    if (mounted) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      _refresh();
+    }
+  }
+
+  Future<void> _touchLastUsed(String id) async {
+    if (!_hintSeen) {
+      setState(() => _hintSeen = true);
+      await _savePref('hint_seen', true);
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    setState(() => _lastUsed[id] = now);
+    await _savePref('last_used', _lastUsed);
+  }
+
+  static String _ago(int ms) {
+    final d = DateTime.now().millisecondsSinceEpoch - ms;
+    if (d < 60000) return '刚刚';
+    if (d < 3600000) return '${d ~/ 60000} 分钟前';
+    if (d < 86400000) return '${d ~/ 3600000} 小时前';
+    return '${d ~/ 86400000} 天前';
+  }
+
+  Future<void> _sortByRecent() async {
+    final list = [...widget.devices];
+    list.sort((a, b) =>
+        (_lastUsed[b.id] ?? 0).compareTo(_lastUsed[a.id] ?? 0));
+    await widget.onChange(list);
+    if (mounted) setState(() {});
   }
 
   Future<void> _onReorder(int oldIndex, int newIndex) async {
@@ -2585,32 +2722,13 @@ class _DeviceListPageState extends State<DeviceListPage>
     if (text == null || text.trim().isEmpty) return;
     try {
       final j = jsonDecode(text.trim());
-      final raw = j is Map
-          ? (j['devices'] as List? ?? const [])
-          : (j is List ? j : const []);
-      final imported = <AppConfig>[];
-      for (final e in raw.whereType<Map>()) {
-        final c = AppConfig.fromJson(Map<String, dynamic>.from(e));
-        if (c.host.isEmpty || c.udid.isEmpty) continue;
-        if (c.id.isEmpty) c.id = DeviceStore.newId();
-        imported.add(c);
-      }
-      if (imported.isEmpty) throw '没有可导入的设备';
-      final list = [...widget.devices];
-      for (final c in imported) {
-        final i = list.indexWhere(
-            (e) => e.id == c.id || (e.host == c.host && e.udid == c.udid));
-        if (i >= 0) {
-          list[i] = c;
-        } else {
-          list.add(c);
-        }
-      }
+      final list = mergeImportedDevices(widget.devices, j);
+      if (list.isEmpty) throw '没有可导入的设备';
       await widget.onChange(list);
       if (mounted) {
         setState(() {});
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('已导入 ${imported.length} 台设备')));
+            .showSnackBar(SnackBar(content: Text('已导入，当前共 ${list.length} 台设备')));
         _refresh();
       }
     } catch (e) {
@@ -2713,7 +2831,8 @@ class _DeviceListPageState extends State<DeviceListPage>
           title: Text(d.displayName,
               style: const TextStyle(fontWeight: FontWeight.w600)),
           subtitle: Text(
-              '${d.udid} · ${_stateLabel(s)}\n网关 ${d.gatewayLabel}',
+              '${d.udid} · ${_stateLabel(s)}\n网关 ${d.gatewayLabel}'
+              '${_lastUsed[d.id] != null ? ' · 上次 ${_ago(_lastUsed[d.id]!)}' : ''}',
               style: TextStyle(
                   color: _stateColor(s).withValues(alpha: s == null ? 0.7 : 0.95),
                   fontSize: 12,
@@ -2780,6 +2899,8 @@ class _DeviceListPageState extends State<DeviceListPage>
                 Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const AboutPage()),
                 );
+              } else if (v == 'sort_recent') {
+                _sortByRecent();
               } else if (v == 'export') {
                 _exportDevices();
               } else if (v == 'import') {
@@ -2789,6 +2910,14 @@ class _DeviceListPageState extends State<DeviceListPage>
               }
             },
             itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'sort_recent',
+                child: Row(children: [
+                  Icon(Icons.history, size: 20),
+                  SizedBox(width: 12),
+                  Text('按最近使用排序'),
+                ]),
+              ),
               PopupMenuItem(
                 value: 'export',
                 child: Row(children: [
@@ -2813,6 +2942,7 @@ class _DeviceListPageState extends State<DeviceListPage>
                   Text('关于 / 检查更新'),
                 ]),
               ),
+              PopupMenuDivider(),
               PopupMenuItem(
                 value: 'exit',
                 child: Row(children: [
@@ -2831,11 +2961,14 @@ class _DeviceListPageState extends State<DeviceListPage>
               onRefresh: _refresh,
               child: ReorderableListView.builder(
                 padding: const EdgeInsets.all(16),
-                header: const Padding(
-                  padding: EdgeInsets.only(bottom: 4),
-                  child: Text('点击设备进入远控；长按可拖动排序；右侧菜单可编辑 / 删除',
-                      style: TextStyle(color: Colors.white38, fontSize: 12)),
-                ),
+                header: _hintSeen
+                    ? null
+                    : const Padding(
+                        padding: EdgeInsets.only(bottom: 4),
+                        child: Text('点击设备进入远控；长按可拖动排序；右侧菜单可编辑 / 删除',
+                            style:
+                                TextStyle(color: Colors.white38, fontSize: 12)),
+                      ),
                 itemCount: devs.length,
                 onReorderItem: _onReorder,
                 itemBuilder: (_, i) =>
