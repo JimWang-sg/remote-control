@@ -840,7 +840,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _loading = true;
   String? _error;
   bool _isList = false;
-  bool _audioOn = true;
+  bool _audioOn = false;
   bool _audioRunning = false;
   String _audioStatus = '未启动';
   int _audioGen = 0;
@@ -882,7 +882,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
             } else {
               _injectTouchFix();
               _applyControlButtons();
-              if (_audioOn) _setAudio(true);
             }
           },
           onWebResourceError: (e) {
@@ -980,7 +979,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   void _start() async {
     _isList = false;
     _bootstrapping = true;
-    if (_audioOn) _setAudio(true);
     await _adaptRemoteScreen();
     if (!mounted) return;
     _controller.loadRequest(Uri.parse('${_cfg.baseUrl}/'));
@@ -1508,12 +1506,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               onTap: () => Navigator.pop(ctx, 'back'),
             ),
             ListTile(
-              leading: Icon(_audioOn ? Icons.volume_up : Icons.volume_off),
-              title: Text(_audioOn ? '声音：开' : '声音：关'),
-              onLongPress: () async { try { await _audioChannel.invokeMethod('testTone'); } catch (_) {} },
-              onTap: () => Navigator.pop(ctx, 'audio'),
-            ),
-            ListTile(
               leading: Icon(_cfg.showControlButtons
                   ? Icons.view_sidebar
                   : Icons.view_sidebar_outlined),
@@ -1562,8 +1554,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     switch (action) {
       case 'back':
         _sendRemoteBack();
-      case 'audio':
-        _setAudio(!_audioOn);
       case 'controls':
         _toggleControlButtons();
       case 'reload':
