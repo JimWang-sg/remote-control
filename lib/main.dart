@@ -1606,11 +1606,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               subtitle: const Text('停止串流，返回设备列表'),
               onTap: () => Navigator.pop(ctx, 'close'),
             ),
-            ListTile(
-              leading: const Icon(Icons.settings),
-              title: const Text('设置'),
-              onTap: () => Navigator.pop(ctx, 'settings'),
-            ),
           ],
           ),
         ),
@@ -1625,8 +1620,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       case 'close':
         // PopScope(canPop:false) 会把 maybePop 拦掉（转成远程返回键），这里必须强制 pop
         Navigator.of(context).pop();
-      case 'settings':
-        _openSettings();
     }
   }
 
