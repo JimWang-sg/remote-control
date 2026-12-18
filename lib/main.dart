@@ -107,10 +107,13 @@ class AppConfig {
     final ms = int.tryParse(maxSize) ?? 0;
     final br = int.tryParse(bitRate) ?? 0;
     final fps = int.tryParse(maxFps) ?? 0;
+    final isEmu = udid.startsWith('emulator-');
     if (ms > 0) extra.write('&maxSize=$ms');
+    // 真机默认限 720：荣耀 9X 等海思 OMX 编码器不接受 1080 宽（UnsupportedSetting → 编码器崩溃黑屏）
+    else if (!isEmu) extra.write('&maxSize=720');
     // 0=真机感默认：12 Mbps + 60fps（旧默认 6 Mbps/30fps，滑动发糊发涩）
-    extra.write('&bitRate=${(br > 0 ? br : 12000) * 1000}');
-    extra.write('&maxFps=${fps > 0 ? fps : 60}');
+    extra.write('&bitRate=${(br > 0 ? br : (isEmu ? 12000 : 4000)) * 1000}');
+    extra.write('&maxFps=${fps > 0 ? fps : (isEmu ? 60 : 30)}');
     return '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
         '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
         '&ws=${Uri.encodeComponent('${isHttps ? 'wss' : 'ws'}://$host:$port/?action=proxy-adb&remote=tcp%3A8886&udid=$udid')}'
@@ -301,7 +304,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
         },
       );
     }
-    return ViewerPage(
+    return DeviceListPage(
       config: cfg,
       onConfigChanged: (c) async {
         await ConfigStore.save(c);
@@ -2017,6 +2020,272 @@ class _AboutPageState extends State<AboutPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 设备列表页：打开 App 先显示网关上的可用设备（在线/离线分组），点在线设备才进入远控画面
+class DeviceListPage extends StatefulWidget {
+  const DeviceListPage({
+    super.key,
+    required this.config,
+    required this.onConfigChanged,
+  });
+
+  final AppConfig config;
+  final Future<void> Function(AppConfig) onConfigChanged;
+
+  @override
+  State<DeviceListPage> createState() => _DeviceListPageState();
+}
+
+class _DeviceListPageState extends State<DeviceListPage> {
+  final Map<String, Map<String, dynamic>> _devices = {};
+  WebSocket? _ws;
+  Timer? _retry;
+  int _gen = 0;
+  String? _error;
+  bool _connecting = true;
+
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    _connect();
+  }
+
+  @override
+  void dispose() {
+    _gen++;
+    _retry?.cancel();
+    try {
+      _ws?.close();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Uri _listUri() {
+    final c = widget.config;
+    return Uri(
+      scheme: c.isHttps ? 'wss' : 'ws',
+      host: c.host,
+      port: int.tryParse(c.port) ?? (c.isHttps ? 8443 : 8088),
+      path: '/',
+      queryParameters: {'action': 'goog-device-list'},
+    );
+  }
+
+  void _connect() {
+    _retry?.cancel();
+    final gen = ++_gen;
+    if (mounted) {
+      setState(() {
+        _error = null;
+        _connecting = true;
+      });
+    }
+    final c = widget.config;
+    final auth = 'Basic ' + base64Encode(utf8.encode('${c.user}:${c.pass}'));
+    () async {
+      try {
+        final ws = await WebSocket.connect(
+          _listUri().toString(),
+          headers: {'Authorization': auth},
+          customClient: deviceHttpClient(c.host, seconds: 8),
+        );
+        if (gen != _gen) {
+          try {
+            ws.close();
+          } catch (_) {}
+          return;
+        }
+        _ws = ws;
+        if (mounted) setState(() => _connecting = false);
+        ws.listen((msg) {
+          if (gen != _gen || !mounted) return;
+          try {
+            final obj = jsonDecode(msg as String) as Map<String, dynamic>;
+            final data = obj['data'];
+            if (data is! Map) return;
+            final list = data['list'];
+            if (list is List) {
+              for (final d in list) {
+                if (d is Map && d['udid'] != null) {
+                  _devices[d['udid'] as String] = Map<String, dynamic>.from(d);
+                }
+              }
+            } else if (data['device'] is Map) {
+              final d = Map<String, dynamic>.from(data['device'] as Map);
+              final u = d['udid'];
+              if (u != null) _devices[u as String] = d;
+            }
+            if (mounted) setState(() {});
+          } catch (_) {}
+        }, onError: (Object e) {
+          if (gen != _gen || !mounted) return;
+          setState(() {
+            _error = '连接失败：$e';
+            _connecting = false;
+          });
+          _scheduleRetry();
+        }, onDone: () {
+          if (gen != _gen || !mounted) return;
+          _scheduleRetry();
+        });
+      } catch (e) {
+        if (gen != _gen || !mounted) return;
+        setState(() {
+          _error = '连接网关失败：$e';
+          _connecting = false;
+        });
+        _scheduleRetry();
+      }
+    }();
+  }
+
+  void _scheduleRetry() {
+    _retry?.cancel();
+    _retry = Timer(const Duration(seconds: 4), () {
+      if (mounted) _connect();
+    });
+  }
+
+  bool _online(Map<String, dynamic> d) => (d['state'] ?? '') == 'device';
+
+  String _name(Map<String, dynamic> d) {
+    final m =
+        '${d['ro.product.manufacturer'] ?? ''} ${d['ro.product.model'] ?? ''}'
+            .trim();
+    if (m.isNotEmpty) return m;
+    return (d['udid'] ?? '') as String;
+  }
+
+  void _openViewer(String udid) {
+    final c = widget.config;
+    final nc = AppConfig.fromJson(c.toJson())..udid = udid;
+    widget.onConfigChanged(nc);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) =>
+          ViewerPage(config: nc, onConfigChanged: widget.onConfigChanged),
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final online = _devices.values.where(_online).toList()
+      ..sort((a, b) => (a['udid'] ?? '').compareTo(b['udid'] ?? ''));
+    final offline = _devices.values.where((d) => !_online(d)).toList()
+      ..sort((a, b) => (a['udid'] ?? '').compareTo(b['udid'] ?? ''));
+    return Scaffold(
+      backgroundColor: const Color(0xFFEEF1F5),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFFEEF1F5),
+        title: const Text('可控设备',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        actions: [
+          IconButton(
+            tooltip: '刷新',
+            icon: const Icon(Icons.refresh),
+            onPressed: _connect,
+          ),
+          IconButton(
+            tooltip: '网关设置',
+            icon: const Icon(Icons.settings),
+            onPressed: () {
+              Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => SetupPage(
+                  initial: widget.config,
+                  firstRun: false,
+                  onSaved: (c) async {
+                    await widget.onConfigChanged(c);
+                    if (!mounted) return;
+                    setState(() => _devices.clear());
+                    _connect();
+                  },
+                ),
+              ));
+            },
+          ),
+        ],
+      ),
+      body: (_error != null && _devices.isEmpty)
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Text(_error!, textAlign: TextAlign.center),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(onPressed: _connect, child: const Text('重试')),
+                ],
+              ),
+            )
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                _groupTitle('在线设备', online.length),
+                for (final d in online) _card(d, true),
+                if (offline.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  _groupTitle('离线设备', offline.length),
+                  for (final d in offline) _card(d, false),
+                ],
+                if (_connecting && _devices.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(32),
+                    child: Center(child: CircularProgressIndicator()),
+                  ),
+              ],
+            ),
+    );
+  }
+
+  Widget _groupTitle(String text, int n) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Text('$text $n',
+          style: const TextStyle(
+              fontSize: 14,
+              color: Colors.black54,
+              fontWeight: FontWeight.w600)),
+    );
+  }
+
+  Widget _card(Map<String, dynamic> d, bool online) {
+    final udid = (d['udid'] ?? '') as String;
+    final ver = '${d['ro.build.version.release'] ?? ''}'.trim();
+    final sub = online
+        ? '在线${ver.isEmpty ? '' : ' · Android $ver'}'
+        : '${d['state'] ?? '离线'}${ver.isEmpty ? '' : ' · Android $ver'}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Card(
+        color: Colors.white,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: ListTile(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          onTap: online ? () => _openViewer(udid) : null,
+          leading: CircleAvatar(
+            backgroundColor:
+                online ? const Color(0x1A3D7EFF) : const Color(0x11000000),
+            child: Icon(Icons.smartphone,
+                color: online ? const Color(0xFF3D7EFF) : Colors.grey),
+          ),
+          title: Text(_name(d),
+              style: const TextStyle(fontWeight: FontWeight.w600)),
+          subtitle: Text(sub,
+              style: TextStyle(
+                  color: online ? const Color(0xFF3D7EFF) : Colors.grey,
+                  fontSize: 12)),
+          trailing: Icon(Icons.chevron_right,
+              color: online ? Colors.grey : Colors.black26),
+        ),
       ),
     );
   }
