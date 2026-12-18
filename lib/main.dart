@@ -109,10 +109,11 @@ class AppConfig {
     final fps = int.tryParse(maxFps) ?? 0;
     final isEmu = udid.startsWith('emulator-');
     if (ms > 0) extra.write('&maxSize=$ms');
-    // 真机默认限 720：荣耀 9X 等海思 OMX 编码器不接受 1080 宽（UnsupportedSetting → 编码器崩溃黑屏）
-    else if (!isEmu) extra.write('&maxSize=720');
+    // 真机默认 bounds=1920：9X 实测 886x1920（≈0.82 倍原生）编码 OK；
+    // 海思编码器高度 >1920 或部分 1080 宽配置会 UnsupportedSetting 崩溃 → 黑屏
+    else if (!isEmu) extra.write('&maxSize=1920');
     // 0=真机感默认：12 Mbps + 60fps（旧默认 6 Mbps/30fps，滑动发糊发涩）
-    extra.write('&bitRate=${(br > 0 ? br : (isEmu ? 12000 : 4000)) * 1000}');
+    extra.write('&bitRate=${(br > 0 ? br : (isEmu ? 12000 : 8000)) * 1000}');
     extra.write('&maxFps=${fps > 0 ? fps : (isEmu ? 60 : 30)}');
     return '$baseUrl/?_=${DateTime.now().millisecondsSinceEpoch}'
         '#!action=stream&udid=$udid&player=${playerOverride ?? player}'
