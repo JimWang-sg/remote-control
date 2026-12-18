@@ -1588,11 +1588,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
-              leading: const Icon(Icons.arrow_back),
-              title: const Text('远程返回键'),
-              onTap: () => Navigator.pop(ctx, 'back'),
-            ),
-            ListTile(
               leading: Icon(_cfg.showControlButtons
                   ? Icons.view_sidebar
                   : Icons.view_sidebar_outlined),
@@ -1616,22 +1611,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               title: const Text('设置'),
               onTap: () => Navigator.pop(ctx, 'settings'),
             ),
-            ListTile(
-              leading: const Icon(Icons.info_outline),
-              title: const Text('关于'),
-              onTap: () => Navigator.pop(ctx, 'about'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.system_update_alt),
-              title: const Text('检查更新'),
-              subtitle: const Text('下载并安装新版本'),
-              onTap: () => Navigator.pop(ctx, 'update'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.exit_to_app),
-              title: const Text('退出'),
-              onTap: () => Navigator.pop(ctx, 'exit'),
-            ),
           ],
           ),
         ),
@@ -1639,8 +1618,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     );
     if (!mounted || action == null) return;
     switch (action) {
-      case 'back':
-        _sendRemoteBack();
       case 'controls':
         _toggleControlButtons();
       case 'reload':
@@ -1650,13 +1627,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         Navigator.of(context).pop();
       case 'settings':
         _openSettings();
-      case 'about':
-      case 'update':
-        Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const AboutPage()),
-        );
-      case 'exit':
-        SystemNavigator.pop();
     }
   }
 
@@ -2376,6 +2346,39 @@ class _DeviceListPageState extends State<DeviceListPage> {
             tooltip: '添加设备',
             icon: const Icon(Icons.add),
             onPressed: () => _edit(null),
+          ),
+          PopupMenuButton<String>(
+            tooltip: '更多',
+            icon: const Icon(Icons.more_vert),
+            onSelected: (v) {
+              if (v == 'about') {
+                Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const AboutPage()),
+                );
+              } else if (v == 'exit') {
+                SystemNavigator.pop();
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'about',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.info_outline),
+                  title: Text('关于 / 检查更新'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'exit',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.exit_to_app),
+                  title: Text('退出'),
+                ),
+              ),
+            ],
           ),
         ],
       ),
