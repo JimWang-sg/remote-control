@@ -1,103 +1,66 @@
 package com.ch.remote_control
 
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.view.WindowManager
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Executors
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterFragmentActivity() {
     private val channelName = "com.ch.remote_control/install"
-    private val audioChannelName = "com.ch.remote_control/audio"
-
-    private var audioTrack: AudioTrack? = null
-    private val audioQueue = ArrayBlockingQueue<ByteArray>(32)
-    private val audioExecutor = Executors.newSingleThreadExecutor()
-    @Volatile private var audioRunning = false
-    @Volatile private var writtenBytes = 0L
-    @Volatile private var writeErrors = 0
-    @Volatile private var lastWriteRet = 0
+    private val secureChannelName = "com.ch.remote_control/secure"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    @Volatile private var writerStarted = false
-
-    private fun ensureWriter() {
-        if (writerStarted) return
-        writerStarted = true
-        audioExecutor.execute {
-            while (true) {
-                val chunk = try {
-                    audioQueue.take()
-                } catch (e: InterruptedException) {
-                    break
-                }
-                val track = audioTrack
-                if (!audioRunning || track == null) continue
-                try {
-                    val ret = track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                    lastWriteRet = ret
-                    if (ret > 0) writtenBytes += ret else writeErrors++
-                } catch (e: Exception) {
-                    writeErrors++
-                }
-            }
-        }
-    }
-
-    private fun startAudio(sampleRate: Int) {
-        stopAudio()
-        ensureWriter()
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
+    private fun keystoreKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        kg.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
         )
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-            )
-            .setBufferSizeInBytes(((maxOf(minBuf * 4, sampleRate) + 3) / 4) * 4)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-        audioTrack = track
-        audioRunning = true
-        track.setVolume(1.0f)
-        track.play()
+        return kg.generateKey()
     }
 
-    private fun stopAudio() {
-        audioRunning = false
-        audioQueue.clear()
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.stop()
-            audioTrack?.release()
-        } catch (e: Exception) {
-        }
-        audioTrack = null
+    private fun encryptValue(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey())
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val out = ByteArray(iv.size + ct.size)
+        System.arraycopy(iv, 0, out, 0, iv.size)
+        System.arraycopy(ct, 0, out, iv.size, ct.size)
+        return Base64.encodeToString(out, Base64.NO_WRAP)
+    }
+
+    private fun decryptValue(enc: String): String {
+        val raw = Base64.decode(enc, Base64.NO_WRAP)
+        val iv = raw.copyOfRange(0, 12)
+        val ct = raw.copyOfRange(12, raw.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, keystoreKey(), GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -128,77 +91,22 @@ class MainActivity : FlutterFragmentActivity() {
                     result.notImplemented()
                 }
             }
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, audioChannelName)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, secureChannelName)
             .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "start" -> {
-                        val rate = call.argument<Int>("sampleRate") ?: 44100
-                        try {
-                            startAudio(rate)
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.error("audio_start_failed", e.message, null)
-                        }
+                val value = call.argument<String>("value") ?: ""
+                try {
+                    when (call.method) {
+                        "encrypt" -> result.success(encryptValue(value))
+                        "decrypt" -> result.success(decryptValue(value))
+                        else -> result.notImplemented()
                     }
-                    "write" -> {
-                        val raw = call.argument<ByteArray>("bytes")
-                        if (raw != null && audioRunning) {
-                            // 模拟器原始电平偏低（峰值约 16%），放大 3 倍并限幅
-                            val bytes = ByteArray(raw.size)
-                            var i = 0
-                            while (i + 1 < raw.size) {
-                                var v = (raw[i].toInt() and 0xff) or (raw[i + 1].toInt() shl 8)
-                                if (v > 32767) v -= 65536
-                                v = (v * 3).coerceIn(-32768, 32767)
-                                bytes[i] = (v and 0xff).toByte()
-                                bytes[i + 1] = ((v shr 8) and 0xff).toByte()
-                                i += 2
-                            }
-                            // 队列满丢最旧的，贴回实时不积延迟
-                            while (!audioQueue.offer(bytes)) {
-                                audioQueue.poll()
-                            }
-                        }
-                        result.success(audioQueue.size)
-                    }
-                    "stats" -> {
-                        val t = audioTrack
-                        result.success(
-                            "state=${t?.state} play=${t?.playState} head=${t?.playbackHeadPosition} " +
-                            "written=$writtenBytes ret=$lastWriteRet err=$writeErrors queue=${audioQueue.size} running=$audioRunning"
-                        )
-                    }
-                    "testTone" -> {
-                        try {
-                            if (!audioRunning) startAudio(44100)
-                            val rate = 44100
-                            val buf = ByteArray(rate * 4)
-                            for (i in 0 until rate) {
-                                val v = (kotlin.math.sin(2 * Math.PI * 440 * i / rate) * 16000).toInt()
-                                buf[i * 4] = (v and 0xff).toByte()
-                                buf[i * 4 + 1] = ((v shr 8) and 0xff).toByte()
-                                buf[i * 4 + 2] = (v and 0xff).toByte()
-                                buf[i * 4 + 3] = ((v shr 8) and 0xff).toByte()
-                            }
-                            audioQueue.clear()
-                            audioQueue.offer(buf)
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.error("tone_failed", e.message, null)
-                        }
-                    }
-                    "stop" -> {
-                        stopAudio()
-                        result.success(true)
-                    }
-                    else -> result.notImplemented()
+                } catch (e: Exception) {
+                    result.error("keystore_error", e.message, null)
                 }
             }
     }
 
-    override fun onDestroy() {
-        stopAudio()
-        audioExecutor.shutdownNow()
-        super.onDestroy()
+    companion object {
+        private const val KEY_ALIAS = "rc_cred_key"
     }
 }

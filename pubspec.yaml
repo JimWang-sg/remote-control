@@ -1,7 +1,7 @@
 name: remote_control
 description: "手机端远控客户端：通过网页串流控制本机安卓模拟器/设备。"
 publish_to: 'none'
-version: 1.8.3+43
+version: 1.9.0+44
 
 environment:
   sdk: ^3.14.0
@@ -14,7 +14,6 @@ dependencies:
   webview_flutter_android: ^4.14.1
   path_provider: ^2.1.6
   package_info_plus: ^10.2.2
-  local_auth: ^3.0.4
   mobile_scanner: ^7.5.1
 
 dev_dependencies:

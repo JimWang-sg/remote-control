@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:local_auth/local_auth.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -14,33 +12,6 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 const kGithubRepo = 'JimWang-sg/remote-control';
 const kGithubUrl = 'https://github.com/JimWang-sg/remote-control';
-
-final LocalAuthentication _localAuth = LocalAuthentication();
-
-/// 本地指纹/生物识别验证；设备不支持或未录入生物识别时返回 false。
-Future<bool> biometricGate(String reason) async {
-  try {
-    if (!await _localAuth.isDeviceSupported()) return false;
-    if (!await _localAuth.canCheckBiometrics) return false;
-    return await _localAuth.authenticate(
-      localizedReason: reason,
-      biometricOnly: true,
-      persistAcrossBackgrounding: true,
-    );
-  } catch (_) {
-    return false;
-  }
-}
-
-/// 设备是否具备可用的生物识别（用于决定是否启用 App 锁）
-Future<bool> biometricsAvailable() async {
-  try {
-    return await _localAuth.isDeviceSupported() &&
-        await _localAuth.canCheckBiometrics;
-  } catch (_) {
-    return false;
-  }
-}
 
 const _players = <String, String>{
   'webcodecs': 'WebCodecs（低延迟，推荐）',
@@ -62,6 +33,36 @@ HttpClient deviceHttpClient(String host, {int seconds = 6}) {
   return c;
 }
 
+/// 把底层异常翻译成用户看得懂的原因
+String friendlyError(Object e) {
+  final t = e.toString();
+  if (t.contains('SocketException') ||
+      t.contains('Connection refused') ||
+      t.contains('Failed host lookup') ||
+      t.contains('No route to host') ||
+      t.contains('TimeoutException') ||
+      t.contains('timed out')) {
+    return '网关不可达（检查地址、端口、是否同一网络）';
+  }
+  if (t.contains('401')) return '账号或密码错误（401）';
+  if (t.contains('403')) return '网关拒绝访问（403）';
+  if (t.contains('404')) return '地址不对（404）';
+  return t;
+}
+
+/// 比较版本号（忽略 v 前缀，按 . + - 分段比较数字）
+int compareVersions(String a, String b) {
+  final pa = a.replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[.+\-]'));
+  final pb = b.replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[.+\-]'));
+  final n = pa.length > pb.length ? pa.length : pb.length;
+  for (var i = 0; i < n; i++) {
+    final x = i < pa.length ? int.tryParse(pa[i]) ?? 0 : 0;
+    final y = i < pb.length ? int.tryParse(pb[i]) ?? 0 : 0;
+    if (x != y) return x.compareTo(y);
+  }
+  return 0;
+}
+
 /// 一台被控设备（含它所在网关的连接信息与画面参数）
 class AppConfig {
   String id; // 本地唯一 id
@@ -76,7 +77,6 @@ class AppConfig {
   String maxSize; // 远程画面长边像素，0=不限制
   String bitRate; // 码率 kbps，0=默认
   String maxFps; // 最大帧率，0=默认
-  bool fingerprintVerified; // 保留字段（指纹锁已停用）
   bool showControlButtons; // 显示原控制按键栏（音量键等），默认隐藏满屏
 
   AppConfig({
@@ -92,7 +92,6 @@ class AppConfig {
     this.maxSize = '0',
     this.bitRate = '0',
     this.maxFps = '0',
-    this.fingerprintVerified = false,
     this.showControlButtons = false,
   });
 
@@ -116,10 +115,14 @@ class AppConfig {
     final br = int.tryParse(bitRate) ?? 0;
     final fps = int.tryParse(maxFps) ?? 0;
     final isEmu = udid.startsWith('emulator-');
-    if (ms > 0) extra.write('&maxSize=$ms');
+    if (ms > 0) {
+      extra.write('&maxSize=$ms');
+    }
     // 真机默认 bounds=1920：9X 实测 886x1920（≈0.82 倍原生）编码 OK；
     // 海思编码器高度 >1920 或部分 1080 宽配置会 UnsupportedSetting 崩溃 → 黑屏
-    else if (!isEmu) extra.write('&maxSize=1920');
+    else if (!isEmu) {
+      extra.write('&maxSize=1920');
+    }
     // 0=真机感默认：12 Mbps + 60fps（旧默认 6 Mbps/30fps，滑动发糊发涩）
     extra.write('&bitRate=${(br > 0 ? br : (isEmu ? 12000 : 8000)) * 1000}');
     extra.write('&maxFps=${fps > 0 ? fps : (isEmu ? 60 : 30)}');
@@ -142,7 +145,6 @@ class AppConfig {
         'maxSize': maxSize,
         'bitRate': bitRate,
         'maxFps': maxFps,
-        'fingerprintVerified': fingerprintVerified,
         'showControlButtons': showControlButtons,
       };
 
@@ -163,7 +165,6 @@ class AppConfig {
         maxSize: (j['maxSize'] ?? '0').toString(),
         bitRate: (j['bitRate'] ?? '0').toString(),
         maxFps: (j['maxFps'] ?? '0').toString(),
-        fingerprintVerified: j['fingerprintVerified'] == true,
         showControlButtons: j['showControlButtons'] == true,
     );
   }
@@ -171,6 +172,8 @@ class AppConfig {
 
 /// 本地设备列表存储（devices.json）；自动迁移旧版单设备 config.json
 class DeviceStore {
+  static const _secure = MethodChannel('com.ch.remote_control/secure');
+
   static Future<File> _file(String name) async {
     final dir = await getApplicationSupportDirectory();
     await dir.create(recursive: true);
@@ -179,17 +182,48 @@ class DeviceStore {
 
   static String newId() => DateTime.now().microsecondsSinceEpoch.toString();
 
+  /// 用系统 Keystore（AES-GCM）加密；失败返回空串（调用方退回明文，避免丢密码）
+  static Future<String> _encrypt(String plain) async {
+    if (plain.isEmpty) return '';
+    try {
+      return await _secure.invokeMethod<String>('encrypt', {'value': plain}) ??
+          '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<String> _decrypt(String enc) async {
+    if (enc.isEmpty) return '';
+    try {
+      return await _secure.invokeMethod<String>('decrypt', {'value': enc}) ??
+          '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   static Future<List<AppConfig>> load() async {
     try {
       final f = await _file('devices.json');
       if (await f.exists()) {
         final j = jsonDecode(await f.readAsString());
         if (j is Map && j['devices'] is List) {
-          return (j['devices'] as List)
-              .whereType<Map>()
-              .map((e) => AppConfig.fromJson(Map<String, dynamic>.from(e)))
-              .where((c) => c.host.isNotEmpty && c.udid.isNotEmpty)
-              .toList();
+          final out = <AppConfig>[];
+          var needsResave = false;
+          for (final e in (j['devices'] as List).whereType<Map>()) {
+            final m = Map<String, dynamic>.from(e);
+            final enc = (m['passEnc'] ?? '').toString();
+            if (enc.isNotEmpty) {
+              m['pass'] = await _decrypt(enc);
+            } else if ((m['pass'] ?? '').toString().isNotEmpty) {
+              needsResave = true; // 旧版明文密码 → 下次保存时加密
+            }
+            final c = AppConfig.fromJson(m);
+            if (c.host.isNotEmpty && c.udid.isNotEmpty) out.add(c);
+          }
+          if (needsResave) await save(out);
+          return out;
         }
       }
       // 旧版只有一个 config.json → 迁移成一台设备
@@ -213,9 +247,19 @@ class DeviceStore {
   static Future<void> save(List<AppConfig> list) async {
     try {
       final f = await _file('devices.json');
-      await f.writeAsString(jsonEncode({
-        'devices': list.map((e) => e.toJson()).toList(),
-      }));
+      final devs = <Map<String, dynamic>>[];
+      for (final c in list) {
+        final m = c.toJson();
+        final plain = (m.remove('pass') ?? '').toString();
+        final enc = await _encrypt(plain);
+        if (enc.isNotEmpty) {
+          m['passEnc'] = enc;
+        } else if (plain.isNotEmpty) {
+          m['pass'] = plain; // Keystore 不可用时的兜底
+        }
+        devs.add(m);
+      }
+      await f.writeAsString(jsonEncode({'devices': devs}));
     } catch (_) {}
   }
 }
@@ -284,9 +328,11 @@ class SetupPage extends StatefulWidget {
     this.title = '设备设置',
     this.isNew = false,
     this.onDelete,
+    this.existing = const [],
   });
 
   final AppConfig initial;
+  final List<AppConfig> existing; // 已有设备：用于「复制网关」
   final Future<void> Function(AppConfig) onSaved;
   final String title;
   final bool isNew;
@@ -364,9 +410,49 @@ class _SetupPageState extends State<SetupPage> {
         maxSize: _maxSize.text.trim().isEmpty ? '0' : _maxSize.text.trim(),
         bitRate: _bitRate.text.trim().isEmpty ? '0' : _bitRate.text.trim(),
         maxFps: _maxFps.text.trim().isEmpty ? '0' : _maxFps.text.trim(),
-        fingerprintVerified: widget.initial.fingerprintVerified,
         showControlButtons: widget.initial.showControlButtons,
       );
+
+  /// 从已保存设备里选一个网关，复制地址/端口/账号/密码/协议
+  Future<void> _pickGateway() async {
+    final uniq = <String, AppConfig>{};
+    for (final e in widget.existing) {
+      if (e.host.isEmpty) continue;
+      uniq['${e.host}:${e.port}|${e.user}'] = e;
+    }
+    if (uniq.isEmpty) return;
+    final picked = await showModalBottomSheet<AppConfig>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Text('选择已有网关（复制地址与账号）',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
+            ),
+            for (final e in uniq.values)
+              ListTile(
+                leading: const Icon(Icons.dns_outlined),
+                title: Text(e.gatewayLabel),
+                subtitle: Text(e.user.isEmpty ? '无用户名' : '账号 ${e.user}'),
+                onTap: () => Navigator.pop(ctx, e),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null) return;
+    setState(() {
+      _host.text = picked.host;
+      _port.text = picked.port;
+      _user.text = picked.user;
+      _pass.text = picked.pass;
+      _scheme = picked.scheme;
+    });
+  }
 
   Future<void> _scan() async {
     final text = await Navigator.of(context).push<String>(
@@ -486,12 +572,17 @@ class _SetupPageState extends State<SetupPage> {
       await resp.drain<void>();
       if (!mounted) return;
       setState(() {
-        _testResult = resp.statusCode == 200
+        final code = resp.statusCode;
+        _testResult = code == 200
             ? '连接成功（HTTP 200）'
-            : '已连通，但返回 HTTP ${resp.statusCode}（账号或密码可能不对）';
+            : code == 401
+                ? '账号或密码错误（401）'
+                : code == 404
+                    ? '地址不对（404）'
+                    : '已连通，但返回 HTTP $code';
       });
     } catch (e) {
-      if (mounted) setState(() => _testResult = '连接失败：$e');
+      if (mounted) setState(() => _testResult = '连接失败：${friendlyError(e)}');
     } finally {
       client.close(force: true);
       if (mounted) setState(() => _testing = false);
@@ -509,7 +600,7 @@ class _SetupPageState extends State<SetupPage> {
       path: '/',
       queryParameters: {'action': 'goog-device-list'},
     );
-    final auth = 'Basic ' + base64Encode(utf8.encode('${c.user}:${c.pass}'));
+    final auth = 'Basic ${base64Encode(utf8.encode('${c.user}:${c.pass}'))}';
     final ws = await WebSocket.connect(
       uri.toString(),
       headers: {'Authorization': auth},
@@ -572,7 +663,7 @@ class _SetupPageState extends State<SetupPage> {
         if (_name.text.trim().isEmpty) _name.text = m.isNotEmpty ? m : udid;
       });
     } catch (e) {
-      if (mounted) setState(() => _testResult = '获取设备失败：$e');
+      if (mounted) setState(() => _testResult = '获取设备失败：${friendlyError(e)}');
     } finally {
       if (mounted) setState(() => _gwBusy = false);
     }
@@ -621,9 +712,21 @@ class _SetupPageState extends State<SetupPage> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text(
-            '填写被控设备所在网关（ws-scrcpy + nginx）的地址和账号',
-            style: TextStyle(color: Colors.white60, fontSize: 13),
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '填写被控设备所在网关（ws-scrcpy + nginx）的地址和账号',
+                  style: TextStyle(color: Colors.white60, fontSize: 13),
+                ),
+              ),
+              if (widget.existing.any((e) => e.host.isNotEmpty))
+                TextButton.icon(
+                  onPressed: _pickGateway,
+                  icon: const Icon(Icons.copy_all, size: 16),
+                  label: const Text('用已有网关'),
+                ),
+            ],
           ),
           const SizedBox(height: 12),
           TextField(
@@ -927,20 +1030,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _loading = true;
   String? _error;
   bool _isList = false;
-  bool _audioOn = false;
-  bool _audioRunning = false;
-  String _audioStatus = '未启动';
-  int _audioGen = 0;
-  HttpClient? _audioClient;
-  static const _audioChannel = MethodChannel('com.ch.remote_control/audio');
   bool _bootstrapping = false;
   AppLifecycleState? _lastLifecycle;
   Timer? _watchdog;
-
-  // 画质默认：12 Mbps + 60fps（ws-scrcpy 默认只有 480px/0.5Mbps，放大后会糊；
-  // 旧版 6 Mbps/30fps 在 1080x2400 上滑动明显发涩）
-  static const _videoSettings =
-      '{"bitrate":12000000,"maxFps":60,"iFrameInterval":5,"bounds":{"width":1080,"height":2400}}';
 
   @override
   void initState() {
@@ -975,9 +1067,22 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
             if (e.isForMainFrame == true && mounted) {
               setState(() {
                 _loading = false;
-                _error = '加载失败（${e.errorCode}）：${e.description}';
+                _error = '加载失败（${e.errorCode}）：${e.description}\n'
+                    '${friendlyError('${e.errorCode} ${e.description}')}';
               });
             }
+          },
+          onHttpError: (e) {
+            final code = e.response?.statusCode ?? 0;
+            if (code <= 0 || !mounted) return;
+            setState(() {
+              _loading = false;
+              _error = code == 401
+                  ? '账号或密码错误（401）\n请到「编辑设备」里检查用户名/密码'
+                  : code == 404
+                      ? '地址不对（404）\n请检查服务器地址和端口'
+                      : '网关返回 HTTP $code';
+            });
           },
           onSslAuthError: (error) {
             final der = error.certificate?.data;
@@ -1005,9 +1110,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    _audioOn = false;
-    _audioGen++;
-    _audioClient?.close(force: true);
     _watchdog?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -1508,77 +1610,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     await _applyControlButtons();
   }
 
-  /// 开关本地播放被控设备的声音：原生 AudioTrack 直播 PCM。
-  /// 原 WebView fetch + WebAudio 长时间会停读卡死（服务端缓冲堆满），改原生后
-  /// 由 Dart 拉流、Kotlin AudioTrack 播放，断流自动重连。
-  Future<void> _setAudio(bool on) async {
-    if (on && _audioRunning) return;
-    _audioRunning = on;
-    setState(() => _audioOn = on);
-    _audioGen++;
-    final gen = _audioGen;
-    _audioClient?.close(force: true);
-    _audioClient = null;
-    if (!on) {
-      try {
-        await _audioChannel.invokeMethod('stop');
-      } catch (_) {}
-      return;
-    }
-    var failures = 0;
-    while (_audioOn && gen == _audioGen && mounted) {
-      final client = deviceHttpClient(_cfg.host, seconds: 6);
-      _audioClient = client;
-      try {
-        await _audioChannel.invokeMethod('start', {'sampleRate': 44100});
-        final req = await client.getUrl(
-            _cfg.deviceUri('/audio/pcm', {'udid': _cfg.udid}));
-        req.headers.set('Authorization',
-            'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
-        final resp = await req.close();
-        if (resp.statusCode != 200) {
-          throw Exception('audio http ${resp.statusCode}');
-        }
-        failures = 0;
-        _audioStatus = '播放中';
-        var carry = <int>[];
-        await for (final chunk
-            in resp.timeout(const Duration(seconds: 4))) {
-          if (!_audioOn || gen != _audioGen) break;
-          var bytes = chunk;
-          if (carry.isNotEmpty) {
-            bytes = [...carry, ...chunk];
-            carry = <int>[];
-          }
-          final rem = bytes.length % 4;
-          if (rem != 0) {
-            carry = bytes.sublist(bytes.length - rem);
-            bytes = bytes.sublist(0, bytes.length - rem);
-          }
-          if (bytes.isNotEmpty) {
-            await _audioChannel.invokeMethod('write', {'bytes': Uint8List.fromList(bytes)});
-          }
-        }
-        if (_audioOn && gen == _audioGen) throw Exception('audio stream ended');
-      } catch (e) {
-        failures++;
-        _audioStatus = '连接失败重试中：$e';
-      } finally {
-        client.close(force: true);
-        if (_audioClient == client) _audioClient = null;
-      }
-      if (!_audioOn || gen != _audioGen || !mounted) break;
-      await Future.delayed(
-          Duration(milliseconds: failures > 6 ? 5000 : 800 * failures));
-    }
-    if (gen == _audioGen) _audioRunning = false;
-  }
-
   Future<void> _openMenu() async {
-    try {
-      final st = await _audioChannel.invokeMethod('stats');
-      if (st != null) _audioStatus = st.toString();
-    } catch (_) {}
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -1621,67 +1653,6 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         // PopScope(canPop:false) 会把 maybePop 拦掉（转成远程返回键），这里必须强制 pop
         Navigator.of(context).pop();
     }
-  }
-
-  /// 模拟模拟器指纹触摸（虚拟指纹 1），用于 Play 购物验证等黑屏指纹弹窗
-  Future<void> _simulateFingerprint() async {
-    final client = deviceHttpClient(_cfg.host);
-    try {
-      final uri = _cfg
-          .deviceUri('/device/fingerprint', {'udid': _cfg.udid, 'finger': '1'});
-      final req = await client.postUrl(uri);
-      req.headers.set('Authorization',
-          'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
-      final r = jsonDecode(body) as Map<String, dynamic>;
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(r['ok'] == true
-              ? '已模拟指纹'
-              : '模拟指纹失败：${r['error'] ?? r['err'] ?? resp.statusCode}')));
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('模拟指纹失败：$e')));
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  Future<void> _choosePlayer() async {
-    final picked = await showDialog<String>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('选择播放器'),
-        children: _players.entries
-            .map((e) => SimpleDialogOption(
-                  onPressed: () => Navigator.pop(ctx, e.key),
-                  child: Row(
-                    children: [
-                      Icon(
-                        e.key == _cfg.player
-                            ? Icons.radio_button_checked
-                            : Icons.radio_button_unchecked,
-                        size: 18,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(child: Text(e.value)),
-                    ],
-                  ),
-                ))
-            .toList(),
-      ),
-    );
-    if (picked == null) return;
-    _sessionPlayer = null;
-    if (picked == _cfg.player) {
-      _start();
-      return;
-    }
-    setState(() => _cfg.player = picked);
-    await widget.onConfigChanged(_cfg);
-    _start();
   }
 
   Future<void> _openSettings() async {
@@ -1851,18 +1822,6 @@ class _AboutPageState extends State<AboutPage> {
     } catch (_) {}
   }
 
-  static int _cmpVer(String a, String b) {
-    final pa = a.replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[.+\-]'));
-    final pb = b.replaceFirst(RegExp(r'^[vV]'), '').split(RegExp(r'[.+\-]'));
-    final n = pa.length > pb.length ? pa.length : pb.length;
-    for (var i = 0; i < n; i++) {
-      final x = i < pa.length ? int.tryParse(pa[i]) ?? 0 : 0;
-      final y = i < pb.length ? int.tryParse(pb[i]) ?? 0 : 0;
-      if (x != y) return x.compareTo(y);
-    }
-    return 0;
-  }
-
   Future<void> _checkUpdate() async {
     setState(() {
       _checking = true;
@@ -1900,7 +1859,7 @@ class _AboutPageState extends State<AboutPage> {
         _latestNotes = (j['body'] ?? '').toString().trim();
         _assetUrl = url;
         _checked = true;
-        _hasUpdate = tag.isNotEmpty && _cmpVer(tag, _version) > 0 && url != null;
+        _hasUpdate = tag.isNotEmpty && compareVersions(tag, _version) > 0 && url != null;
       });
     } catch (e) {
       if (mounted) setState(() => _error = '检查更新失败：$e');
@@ -2064,7 +2023,8 @@ class DeviceListPage extends StatefulWidget {
   State<DeviceListPage> createState() => _DeviceListPageState();
 }
 
-class _DeviceListPageState extends State<DeviceListPage> {
+class _DeviceListPageState extends State<DeviceListPage>
+    with WidgetsBindingObserver {
   final Map<String, String> _states = {}; // device.id -> device/offline/unreachable
   Timer? _timer;
   bool _checking = false;
@@ -2072,20 +2032,39 @@ class _DeviceListPageState extends State<DeviceListPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _refresh();
-    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _refresh());
+    _startTimer();
+  }
+
+  void _startTimer() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) => _refresh());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     super.dispose();
   }
 
-  /// 查一台已保存设备在其网关上的状态
-  Future<String> _queryState(AppConfig c) async {
-    if (c.host.isEmpty || c.udid.isEmpty) return 'unknown';
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refresh();
+      _startTimer();
+    } else if (state == AppLifecycleState.paused) {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  /// 查一个网关上的全部设备状态（同一网关只开一条 WebSocket）
+  Future<Map<String, String>> _queryGatewayStates(AppConfig c) async {
+    final out = <String, String>{};
+    if (c.host.isEmpty) return out;
     WebSocket? ws;
     try {
       final uri = Uri(
@@ -2095,7 +2074,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
         path: '/',
         queryParameters: {'action': 'goog-device-list'},
       );
-      final auth = 'Basic ' + base64Encode(utf8.encode('${c.user}:${c.pass}'));
+      final auth = 'Basic ${base64Encode(utf8.encode('${c.user}:${c.pass}'))}';
       ws = await WebSocket.connect(
         uri.toString(),
         headers: {'Authorization': auth},
@@ -2108,20 +2087,18 @@ class _DeviceListPageState extends State<DeviceListPage> {
         final list = data['list'];
         if (list is List) {
           for (final d in list) {
-            if (d is Map && d['udid'] == c.udid) {
-              return (d['state'] ?? 'offline').toString();
+            if (d is Map && d['udid'] != null) {
+              out[d['udid'].toString()] = (d['state'] ?? 'offline').toString();
             }
           }
-          return 'offline';
-        }
-        final one = data['device'];
-        if (one is Map && one['udid'] == c.udid) {
-          return (one['state'] ?? 'offline').toString();
+        } else {
+          final one = data['device'];
+          if (one is Map && one['udid'] != null) {
+            out[one['udid'].toString()] = (one['state'] ?? 'offline').toString();
+          }
         }
       }
-      return 'unknown';
-    } catch (_) {
-      return 'unreachable';
+      return out;
     } finally {
       try {
         await ws?.close();
@@ -2134,8 +2111,23 @@ class _DeviceListPageState extends State<DeviceListPage> {
     _checking = true;
     try {
       final next = <String, String>{};
-      await Future.wait(widget.devices.map((c) async {
-        next[c.id] = await _queryState(c);
+      // 按网关分组：同一 host/port/账号的设备共用一次查询
+      final groups = <String, List<AppConfig>>{};
+      for (final c in widget.devices) {
+        final k = '${c.scheme}|${c.host}|${c.port}|${c.user}|${c.pass}';
+        groups.putIfAbsent(k, () => []).add(c);
+      }
+      await Future.wait(groups.values.map((group) async {
+        try {
+          final states = await _queryGatewayStates(group.first);
+          for (final c in group) {
+            next[c.id] = states[c.udid] ?? 'offline';
+          }
+        } catch (_) {
+          for (final c in group) {
+            next[c.id] = 'unreachable';
+          }
+        }
       }));
       if (!mounted) return;
       setState(() {
@@ -2157,6 +2149,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
         initial: initial,
         title: isNew ? '添加设备' : '编辑设备',
         isNew: isNew,
+        existing: widget.devices,
         onSaved: (c) async {
           final list = [...widget.devices];
           final i = list.indexWhere((e) => e.id == c.id);
@@ -2204,6 +2197,13 @@ class _DeviceListPageState extends State<DeviceListPage> {
         _refresh();
       }
     });
+  }
+
+  Future<void> _onReorder(int oldIndex, int newIndex) async {
+    final list = [...widget.devices];
+    final item = list.removeAt(oldIndex);
+    list.insert(newIndex, item);
+    await widget.onChange(list);
   }
 
   Future<void> _confirmDelete(AppConfig d) async {
@@ -2301,7 +2301,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
           subtitle: Text(
               '${d.udid} · ${_stateLabel(s)}\n网关 ${d.gatewayLabel}',
               style: TextStyle(
-                  color: _stateColor(s).withOpacity(s == null ? 0.7 : 0.95),
+                  color: _stateColor(s).withValues(alpha: s == null ? 0.7 : 0.95),
                   fontSize: 12,
                   height: 1.4)),
           isThreeLine: true,
@@ -2379,16 +2379,17 @@ class _DeviceListPageState extends State<DeviceListPage> {
           ? _empty()
           : RefreshIndicator(
               onRefresh: _refresh,
-              child: ListView(
+              child: ReorderableListView.builder(
                 padding: const EdgeInsets.all(16),
-                children: [
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 4),
-                    child: Text('点击设备进入远控；右侧菜单可编辑 / 删除',
-                        style: TextStyle(color: Colors.black45, fontSize: 12)),
-                  ),
-                  for (final d in devs) _card(d),
-                ],
+                header: const Padding(
+                  padding: EdgeInsets.only(bottom: 4),
+                  child: Text('点击设备进入远控；长按可拖动排序；右侧菜单可编辑 / 删除',
+                      style: TextStyle(color: Colors.black45, fontSize: 12)),
+                ),
+                itemCount: devs.length,
+                onReorderItem: _onReorder,
+                itemBuilder: (_, i) =>
+                    KeyedSubtree(key: ValueKey(devs[i].id), child: _card(devs[i])),
               ),
             ),
     );

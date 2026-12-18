@@ -1,24 +1,26 @@
 # 远控（remote_control）
 
-手机端远控客户端（Flutter）。用 WebView 打开自建 ws-scrcpy 网页串流，控制本机安卓模拟器 / 设备，并自动完成 Basic Auth。
+手机端远控客户端（Flutter，中文版项目）。用 WebView 打开自建 ws-scrcpy 网页串流，控制局域网里的安卓真机 / 模拟器。
 
 ## 功能
 
-- 设置页：服务器地址、端口、用户名、密码、设备 UDID
-- 串流页：WebCodecs / MSE(H264 Converter) / Broadway / TinyH264 播放器可选（默认自动用 MSE，兼容性最好）
-- 画面按手机 DPR 写入物理像素 bounds，保持清晰；`fitToScreen=false`
-- 右上角菜单：重新加载、设备列表、切换播放器、设置、关于、退出
-- 关于页：显示版本号（package_info_plus），「检查更新」请求 GitHub Releases API，发现新版本后下载 APK 并调起系统安装（FileProvider + MethodChannel）
+- **可控设备列表**（首页）：设备保存在本地 `devices.json`，可添加 / 编辑 / 删除；每 30 秒刷新在线状态（同一网关的多台设备共用一次查询），App 退到后台暂停轮询
+- **添加设备**：设备名称、网关地址、端口、账号、密码、UDID（可从网关的 `goog-device-list` 里选）、播放器、画质参数；支持扫码填入
+- **串流页**：WebCodecs / MSE(H264 Converter) / Broadway / TinyH264 播放器可选（默认 webcodecs，12 秒无画面自动切 mse）
+- **串流页右上角菜单**：控制按键 / 重新加载 / 关闭画面
+- **首页右上角「更多」**：关于 / 检查更新、退出
+- **关于页**：显示版本号（package_info_plus），「检查更新」请求 GitHub Releases API，发现新版本后下载 APK 并调起系统安装（FileProvider + MethodChannel）
+- **手势**：屏幕底部上滑 = 主页，长滑 = 最近任务；系统返回 = 被控端返回键
 
 ## 构建
 
 ```bash
 export ANDROID_HOME=$HOME/android-sdk
 export JAVA_HOME=$HOME/jdk21
-flutter build apk --release --target-platform android-arm64
+flutter build apk --release --target-platform android-arm64,android-x64
 ```
 
-产物：`build/app/outputs/flutter-apk/app-release.apk`
+产物：`build/app/outputs/flutter-apk/app-release.apk`（通用包，arm64 真机 + x86_64 模拟器都能装）
 
 ## 发布新版本（App 内更新走 GitHub Releases）
 
