@@ -264,6 +264,31 @@ class DeviceStore {
   }
 }
 
+Future<Map<String, dynamic>> _loadPrefs() async {
+  try {
+    final dir = await getApplicationSupportDirectory();
+    final f = File('${dir.path}/prefs.json');
+    if (await f.exists()) {
+      final j = jsonDecode(await f.readAsString());
+      if (j is Map) return Map<String, dynamic>.from(j);
+    }
+  } catch (_) {}
+  return {};
+}
+
+Future<void> _savePref(String key, Object? value) async {
+  final p = await _loadPrefs();
+  if (value == null) {
+    p.remove(key);
+  } else {
+    p[key] = value;
+  }
+  try {
+    final dir = await getApplicationSupportDirectory();
+    await File('${dir.path}/prefs.json').writeAsString(jsonEncode(p));
+  } catch (_) {}
+}
+
 class RemoteApp extends StatelessWidget {
   const RemoteApp({super.key});
 
@@ -1051,6 +1076,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _bootstrapping = false;
   AppLifecycleState? _lastLifecycle;
   Timer? _watchdog;
+  Timer? _reconnectTimer;
+  int _reconnectAttempts = 0;
 
   @override
   void initState() {
@@ -1073,6 +1100,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           },
           onPageFinished: (url) {
             if (!mounted) return;
+            _reconnectAttempts = 0;
+            _reconnectTimer?.cancel();
             setState(() => _loading = false);
             if (_bootstrapping) {
               _injectAndOpenStream();
@@ -1088,6 +1117,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                 _error = '加载失败（${e.errorCode}）：${e.description}\n'
                     '${friendlyError('${e.errorCode} ${e.description}')}';
               });
+              _scheduleReconnect();
             }
           },
           onHttpError: (e) {
@@ -1139,6 +1169,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     SystemChrome.setPreferredOrientations(const []);
+    _reconnectTimer?.cancel();
     _watchdog?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -1563,6 +1594,18 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     _watchdog = Timer(const Duration(seconds: 12), _checkStreamHealth);
   }
 
+  /// 网络错误/断流后自动重试（最多 5 次，每次间隔 3 秒）
+  void _scheduleReconnect() {
+    if (!mounted) return;
+    if (_reconnectTimer?.isActive ?? false) return;
+    if (_reconnectAttempts >= 5) return;
+    _reconnectAttempts++;
+    _reconnectTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted) return;
+      _start();
+    });
+  }
+
   /// 12 秒还没出画面就自动换个播放器再试（webcodecs 解不了 H.264 的机型常见）
   Future<void> _checkStreamHealth() async {
     if (!mounted) return;
@@ -1579,8 +1622,107 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content: Text('WebCodecs 12 秒无画面，本次切 H264 Converter（你的选择已保留）')));
         _loadStream('mse');
+      } else if (st == 'novideo') {
+        // 当前播放器也拿不到画面：自动重连（最多 5 次）
+        if (_reconnectAttempts < 5 && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('画面中断，正在重连（${_reconnectAttempts + 1}/5）…')));
+        }
+        _scheduleReconnect();
       }
     } catch (_) {}
+  }
+
+  /// 远程输入文本（ASCII；经网关 adb input text）
+  Future<void> _sendText(String text) async {
+    final client = deviceHttpClient(_cfg.host, seconds: 5);
+    try {
+      final uri = _cfg.deviceUri('/device/text', {'udid': _cfg.udid, 'text': text});
+      final req = await client.postUrl(uri);
+      req.headers.set('Authorization',
+          'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      Map<String, dynamic> r = const {};
+      try {
+        r = jsonDecode(body) as Map<String, dynamic>;
+      } catch (_) {}
+      if (r['ok'] != true && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('输入失败：${r['error'] ?? 'HTTP ${resp.statusCode}'}')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('输入失败：${friendlyError(e)}')));
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _promptText() async {
+    final ctl = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('输入文字'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          maxLength: 200,
+          decoration: const InputDecoration(
+            hintText: '英文 / 数字 / 符号（不支持中文）',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctl.text),
+            child: const Text('发送'),
+          ),
+        ],
+      ),
+    );
+    if (text == null || text.isEmpty) return;
+    await _sendText(text);
+  }
+
+  /// 截取被控设备当前画面并保存到相册（Pictures/remote_control）
+  Future<void> _screenshot() async {
+    final client = deviceHttpClient(_cfg.host, seconds: 20);
+    try {
+      final uri = _cfg.deviceUri('/device/screenshot', {'udid': _cfg.udid});
+      final req = await client.getUrl(uri);
+      req.headers.set('Authorization',
+          'Basic ${base64Encode(utf8.encode('${_cfg.user}:${_cfg.pass}'))}');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        throw 'HTTP ${resp.statusCode}';
+      }
+      final bytes = <int>[];
+      await for (final chunk in resp) {
+        bytes.addAll(chunk);
+      }
+      final name = 'rc_${DateTime.now().millisecondsSinceEpoch}.png';
+      await const MethodChannel('com.ch.remote_control/media').invokeMethod(
+        'saveImage',
+        {'bytes': Uint8List.fromList(bytes), 'name': name},
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('截图已保存到相册（Pictures/remote_control）')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('截图失败：${friendlyError(e)}')));
+      }
+    } finally {
+      client.close(force: true);
+    }
   }
 
   void _loadList() {
@@ -1647,6 +1789,24 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     await _applyControlButtons();
   }
 
+  Widget _quickKey(BuildContext ctx, IconData icon, String label, String action) {
+    return InkWell(
+      onTap: () => Navigator.pop(ctx, action),
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 22),
+            const SizedBox(height: 4),
+            Text(label, style: const TextStyle(fontSize: 12)),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _openMenu() async {
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -1656,6 +1816,31 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            Row(
+              children: [
+                Expanded(
+                  child: _quickKey(ctx, Icons.arrow_back, '返回', 'back'),
+                ),
+                Expanded(
+                  child: _quickKey(ctx, Icons.home_outlined, '主页', 'home'),
+                ),
+                Expanded(
+                  child: _quickKey(ctx, Icons.apps, '最近任务', 'recents'),
+                ),
+              ],
+            ),
+            ListTile(
+              leading: const Icon(Icons.keyboard_alt_outlined),
+              title: const Text('输入文字'),
+              subtitle: const Text('远程往被控设备输入（英文/数字）'),
+              onTap: () => Navigator.pop(ctx, 'text'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('截图'),
+              subtitle: const Text('保存到相册'),
+              onTap: () => Navigator.pop(ctx, 'shot'),
+            ),
             ListTile(
               leading: Icon(_cfg.showControlButtons
                   ? Icons.view_sidebar
@@ -1688,6 +1873,16 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case 'back':
+        _sendRemoteKey(4);
+      case 'home':
+        _sendRemoteKey(3);
+      case 'recents':
+        _sendRemoteKey(187);
+      case 'text':
+        _promptText();
+      case 'shot':
+        _screenshot();
       case 'controls':
         _toggleControlButtons();
       case 'rotate':
@@ -1843,6 +2038,8 @@ class _AboutPageState extends State<AboutPage> {
   bool _checking = false;
   bool _checked = false;
   bool _hasUpdate = false;
+  String _skippedTag = '';
+  int _assetSize = 0;
   String _latestTag = '';
   String _latestNotes = '';
   String? _assetUrl;
@@ -1859,10 +2056,12 @@ class _AboutPageState extends State<AboutPage> {
   Future<void> _loadInfo() async {
     try {
       final info = await PackageInfo.fromPlatform();
+      final prefs = await _loadPrefs();
       if (!mounted) return;
       setState(() {
         _version = info.version;
         _build = info.buildNumber;
+        _skippedTag = (prefs['skipped_tag'] ?? '').toString();
       });
     } catch (_) {}
   }
@@ -1891,10 +2090,12 @@ class _AboutPageState extends State<AboutPage> {
       final j = jsonDecode(body) as Map<String, dynamic>;
       final tag = (j['tag_name'] ?? '').toString();
       String? url;
+      var size = 0;
       for (final a in (j['assets'] as List? ?? [])) {
         final n = (a['name'] ?? '').toString();
         if (n.endsWith('.apk')) {
           url = a['browser_download_url']?.toString();
+          size = int.tryParse('${a['size'] ?? 0}') ?? 0;
           break;
         }
       }
@@ -1903,8 +2104,12 @@ class _AboutPageState extends State<AboutPage> {
         _latestTag = tag;
         _latestNotes = (j['body'] ?? '').toString().trim();
         _assetUrl = url;
+        _assetSize = size;
         _checked = true;
-        _hasUpdate = tag.isNotEmpty && compareVersions(tag, _version) > 0 && url != null;
+        _hasUpdate = tag.isNotEmpty &&
+            compareVersions(tag, _version) > 0 &&
+            url != null &&
+            tag != _skippedTag;
       });
     } catch (e) {
       if (mounted) setState(() => _error = '检查更新失败：$e');
@@ -1947,6 +2152,10 @@ class _AboutPageState extends State<AboutPage> {
         }
       }
       await sink.close();
+      final expect = _assetSize > 0 ? _assetSize : (total > 0 ? total : 0);
+      if (expect > 0 && got != expect) {
+        throw Exception('下载不完整（$got / $expect 字节），请重试');
+      }
       if (mounted) setState(() => _progress = 1);
       await const MethodChannel('com.ch.remote_control/install')
           .invokeMethod('installApk', {'path': file.path});
@@ -2006,7 +2215,26 @@ class _AboutPageState extends State<AboutPage> {
           ],
           if (_checked && !_hasUpdate) ...[
             const SizedBox(height: 12),
-            const Center(child: Text('已是最新版本')),
+            Center(
+              child: _skippedTag.isNotEmpty && _skippedTag == _latestTag
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('已跳过 $_latestTag'),
+                        TextButton(
+                          onPressed: () async {
+                            await _savePref('skipped_tag', null);
+                            if (mounted) {
+                              setState(() => _skippedTag = '');
+                              await _checkUpdate();
+                            }
+                          },
+                          child: const Text('恢复提示'),
+                        ),
+                      ],
+                    )
+                  : const Text('已是最新版本'),
+            ),
           ],
           if (_hasUpdate) ...[
             const SizedBox(height: 16),
@@ -2029,10 +2257,27 @@ class _AboutPageState extends State<AboutPage> {
                       const SizedBox(height: 6),
                       Text('下载中 ${(_progress * 100).toStringAsFixed(0)}%'),
                     ] else
-                      FilledButton.icon(
-                        onPressed: _downloadAndInstall,
-                        icon: const Icon(Icons.download),
-                        label: const Text('下载并安装'),
+                      Row(
+                        children: [
+                          FilledButton.icon(
+                            onPressed: _downloadAndInstall,
+                            icon: const Icon(Icons.download),
+                            label: const Text('下载并安装'),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: () async {
+                              await _savePref('skipped_tag', _latestTag);
+                              if (mounted) {
+                                setState(() {
+                                  _skippedTag = _latestTag;
+                                  _hasUpdate = false;
+                                });
+                              }
+                            },
+                            child: const Text('跳过此版本'),
+                          ),
+                        ],
                       ),
                   ],
                 ),
@@ -2256,6 +2501,112 @@ class _DeviceListPageState extends State<DeviceListPage>
     await widget.onChange(list);
   }
 
+  Future<void> _exportDevices() async {
+    final data = jsonEncode({
+      'version': 1,
+      'devices': widget.devices.map((e) => e.toJson()).toList(),
+    });
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导出设备列表'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('内容含网关密码，请只发给自己。点「复制」后在新手机上用「导入设备列表」粘贴。',
+                  style: TextStyle(fontSize: 12)),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 200),
+                child: SingleChildScrollView(
+                  child: SelectableText(data, style: const TextStyle(fontSize: 11)),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+          FilledButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: data));
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已复制到剪贴板')));
+              }
+            },
+            child: const Text('复制'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _importDevices() async {
+    final ctl = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导入设备列表'),
+        content: TextField(
+          controller: ctl,
+          maxLines: 6,
+          decoration: const InputDecoration(
+            hintText: '粘贴导出的 JSON',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text),
+              child: const Text('导入')),
+        ],
+      ),
+    );
+    if (text == null || text.trim().isEmpty) return;
+    try {
+      final j = jsonDecode(text.trim());
+      final raw = j is Map
+          ? (j['devices'] as List? ?? const [])
+          : (j is List ? j : const []);
+      final imported = <AppConfig>[];
+      for (final e in raw.whereType<Map>()) {
+        final c = AppConfig.fromJson(Map<String, dynamic>.from(e));
+        if (c.host.isEmpty || c.udid.isEmpty) continue;
+        if (c.id.isEmpty) c.id = DeviceStore.newId();
+        imported.add(c);
+      }
+      if (imported.isEmpty) throw '没有可导入的设备';
+      final list = [...widget.devices];
+      for (final c in imported) {
+        final i = list.indexWhere(
+            (e) => e.id == c.id || (e.host == c.host && e.udid == c.udid));
+        if (i >= 0) {
+          list[i] = c;
+        } else {
+          list.add(c);
+        }
+      }
+      await widget.onChange(list);
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('已导入 ${imported.length} 台设备')));
+        _refresh();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('导入失败：$e')));
+      }
+    }
+  }
+
   Future<void> _confirmDelete(AppConfig d) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -2418,11 +2769,31 @@ class _DeviceListPageState extends State<DeviceListPage>
                 Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const AboutPage()),
                 );
+              } else if (v == 'export') {
+                _exportDevices();
+              } else if (v == 'import') {
+                _importDevices();
               } else if (v == 'exit') {
                 SystemNavigator.pop();
               }
             },
             itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'export',
+                child: Row(children: [
+                  Icon(Icons.upload_file_outlined, size: 20),
+                  SizedBox(width: 12),
+                  Text('导出设备列表'),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'import',
+                child: Row(children: [
+                  Icon(Icons.download_for_offline_outlined, size: 20),
+                  SizedBox(width: 12),
+                  Text('导入设备列表'),
+                ]),
+              ),
               PopupMenuItem(
                 value: 'about',
                 child: Row(children: [
