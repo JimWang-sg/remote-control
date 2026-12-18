@@ -787,73 +787,89 @@ class _SetupPageState extends State<SetupPage> {
               ),
             ),
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _maxSize,
-                  keyboardType: TextInputType.number,
+          const SizedBox(height: 4),
+          Card(
+            margin: EdgeInsets.zero,
+            child: ExpansionTile(
+              shape: const RoundedRectangleBorder(
+                  borderRadius: BorderRadius.all(Radius.circular(12))),
+              collapsedShape: const RoundedRectangleBorder(
+                  borderRadius: BorderRadius.all(Radius.circular(12))),
+              tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+              childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              title: const Text('高级设置', style: TextStyle(fontSize: 15)),
+              subtitle: const Text('画质 / 解码方式 / 协议，默认即可',
+                  style: TextStyle(fontSize: 12, color: Colors.white54)),
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _maxSize,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '分辨率长边',
+                          hintText: '0=原始',
+                          helperText: '如 1080 / 720',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _bitRate,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '码率 kbps',
+                          hintText: '0=12000',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _maxFps,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '帧率',
+                          hintText: '0=60',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('HTTPS 安全连接'),
+                  subtitle: const Text('WebCodecs 低延迟解码需要；关则用 http 回退'),
+                  value: _scheme == 'https',
+                  onChanged: (v) => setState(() {
+                    _scheme = v ? 'https' : 'http';
+                    if (_port.text.trim() == '8088' || _port.text.trim() == '8443') {
+                      _port.text = v ? '8443' : '8088';
+                    }
+                  }),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _player,
                   decoration: const InputDecoration(
-                    labelText: '分辨率长边',
-                    hintText: '0=原始',
-                    helperText: '如 1080 / 720',
+                    labelText: '播放器（解码方式）',
                     border: OutlineInputBorder(),
                   ),
+                  items: _players.entries
+                      .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) setState(() => _player = v);
+                  },
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _bitRate,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '码率 kbps',
-                    hintText: '0=12000',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _maxFps,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '帧率',
-                    hintText: '0=60',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('HTTPS 安全连接'),
-            subtitle: const Text('WebCodecs 低延迟解码需要；关则用 http 回退'),
-            value: _scheme == 'https',
-            onChanged: (v) => setState(() {
-              _scheme = v ? 'https' : 'http';
-              if (_port.text.trim() == '8088' || _port.text.trim() == '8443') {
-                _port.text = v ? '8443' : '8088';
-              }
-            }),
-          ),
-          const SizedBox(height: 12),
-          DropdownButtonFormField<String>(
-            initialValue: _player,
-            decoration: const InputDecoration(
-              labelText: '播放器（解码方式）',
-              border: OutlineInputBorder(),
+              ],
             ),
-            items: _players.entries
-                .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
-                .toList(),
-            onChanged: (v) {
-              if (v != null) setState(() => _player = v);
-            },
           ),
           const SizedBox(height: 16),
           Row(
@@ -1030,6 +1046,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   bool _loading = true;
   String? _error;
   bool _isList = false;
+  bool _landscape = false;
+  static bool _hintShown = false;
   bool _bootstrapping = false;
   AppLifecycleState? _lastLifecycle;
   Timer? _watchdog;
@@ -1106,10 +1124,21 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
       platform.setMediaPlaybackRequiresUserGesture(false);
     }
     _start();
+    if (!_hintShown) {
+      _hintShown = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('底部上滑 = 主页，长按上滑 = 最近任务；从屏幕边缘右滑 = 返回'),
+          duration: Duration(seconds: 4),
+        ));
+      });
+    }
   }
 
   @override
   void dispose() {
+    SystemChrome.setPreferredOrientations(const []);
     _watchdog?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -1604,6 +1633,14 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  Future<void> _toggleOrientation() async {
+    _landscape = !_landscape;
+    await SystemChrome.setPreferredOrientations(_landscape
+        ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
+        : const [DeviceOrientation.portraitUp]);
+    if (mounted) setState(() {});
+  }
+
   Future<void> _toggleControlButtons() async {
     _cfg.showControlButtons = !_cfg.showControlButtons;
     await widget.onConfigChanged(_cfg);
@@ -1628,6 +1665,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               onTap: () => Navigator.pop(ctx, 'controls'),
             ),
             ListTile(
+              leading: const Icon(Icons.screen_rotation),
+              title: Text(_landscape ? '竖屏显示' : '横屏显示'),
+              subtitle: const Text('横屏被控设备看得更清楚'),
+              onTap: () => Navigator.pop(ctx, 'rotate'),
+            ),
+            ListTile(
               leading: const Icon(Icons.refresh),
               title: const Text('重新加载'),
               onTap: () => Navigator.pop(ctx, 'reload'),
@@ -1647,6 +1690,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     switch (action) {
       case 'controls':
         _toggleControlButtons();
+      case 'rotate':
+        _toggleOrientation();
       case 'reload':
         _isList ? _loadList() : _start();
       case 'close':
@@ -2140,10 +2185,15 @@ class _DeviceListPageState extends State<DeviceListPage>
     }
   }
 
-  Future<void> _edit(AppConfig? d) async {
+  Future<void> _edit(AppConfig? d, {AppConfig? copyFrom}) async {
     final isNew = d == null;
-    final initial =
-        d == null ? AppConfig(id: DeviceStore.newId()) : AppConfig.fromJson(d.toJson());
+    final initial = d == null
+        ? AppConfig.fromJson({
+            ...(copyFrom?.toJson() ?? <String, dynamic>{}),
+            'id': DeviceStore.newId(),
+            'name': copyFrom == null ? '' : '${copyFrom.displayName} 副本',
+          })
+        : AppConfig.fromJson(d.toJson());
     await Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => SetupPage(
         initial: initial,
@@ -2309,11 +2359,31 @@ class _DeviceListPageState extends State<DeviceListPage>
             icon: const Icon(Icons.more_vert),
             onSelected: (v) {
               if (v == 'edit') _edit(d);
+              if (v == 'copy') _edit(null, copyFrom: d);
               if (v == 'delete') _confirmDelete(d);
             },
             itemBuilder: (_) => const [
-              PopupMenuItem(value: 'edit', child: Text('编辑设备')),
-              PopupMenuItem(value: 'delete', child: Text('删除设备')),
+              PopupMenuItem(
+                  value: 'edit',
+                  child: Row(children: [
+                    Icon(Icons.edit_outlined, size: 20),
+                    SizedBox(width: 12),
+                    Text('编辑设备'),
+                  ])),
+              PopupMenuItem(
+                  value: 'copy',
+                  child: Row(children: [
+                    Icon(Icons.copy_outlined, size: 20),
+                    SizedBox(width: 12),
+                    Text('复制配置新建'),
+                  ])),
+              PopupMenuItem(
+                  value: 'delete',
+                  child: Row(children: [
+                    Icon(Icons.delete_outline, size: 20),
+                    SizedBox(width: 12),
+                    Text('删除设备'),
+                  ])),
             ],
           ),
         ),
@@ -2355,21 +2425,19 @@ class _DeviceListPageState extends State<DeviceListPage>
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: 'about',
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.info_outline),
-                  title: Text('关于 / 检查更新'),
-                ),
+                child: Row(children: [
+                  Icon(Icons.info_outline, size: 20),
+                  SizedBox(width: 12),
+                  Text('关于 / 检查更新'),
+                ]),
               ),
               PopupMenuItem(
                 value: 'exit',
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.exit_to_app),
-                  title: Text('退出'),
-                ),
+                child: Row(children: [
+                  Icon(Icons.exit_to_app, size: 20),
+                  SizedBox(width: 12),
+                  Text('退出'),
+                ]),
               ),
             ],
           ),
