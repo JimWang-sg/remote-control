@@ -1,7 +1,7 @@
 name: remote_control
 description: "手机端远控客户端：通过网页串流控制本机安卓模拟器/设备。"
 publish_to: 'none'
-version: 1.7.8+32
+version: 1.7.9+33
 
 environment:
   sdk: ^3.14.0

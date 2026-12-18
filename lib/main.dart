@@ -221,16 +221,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
         _cfg = c;
         _loading = false;
       });
-      if (c?.fingerprintVerified == true) return; // 已验证过，后续打开不再验指纹
-      final can = await biometricsAvailable();
-      if (!mounted) return;
-      if (can) {
-        setState(() {
-          _lockEnabled = true;
-          _locked = true;
-        });
-        _unlock();
-      }
+      // 指纹锁已按需求停用：远控被控端无法物理验证指纹，App 启动直接进主界面
     });
   }
 
