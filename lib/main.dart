@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -1082,7 +1083,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    AndroidWebViewController.enableDebugging(true);
+    AndroidWebViewController.enableDebugging(kDebugMode);
     WidgetsBinding.instance.addObserver(this);
     _cfg = AppConfig.fromJson(widget.config.toJson());
     _controller = WebViewController()
@@ -1830,15 +1831,15 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               ],
             ),
             ListTile(
+              dense: true,
               leading: const Icon(Icons.keyboard_alt_outlined),
-              title: const Text('输入文字'),
-              subtitle: const Text('远程往被控设备输入（英文/数字）'),
+              title: const Text('输入文字（英文/数字）'),
               onTap: () => Navigator.pop(ctx, 'text'),
             ),
             ListTile(
+              dense: true,
               leading: const Icon(Icons.photo_camera_outlined),
-              title: const Text('截图'),
-              subtitle: const Text('保存到相册'),
+              title: const Text('截图保存到相册'),
               onTap: () => Navigator.pop(ctx, 'shot'),
             ),
             ListTile(
@@ -1850,9 +1851,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               onTap: () => Navigator.pop(ctx, 'controls'),
             ),
             ListTile(
+              dense: true,
               leading: const Icon(Icons.screen_rotation),
               title: Text(_landscape ? '竖屏显示' : '横屏显示'),
-              subtitle: const Text('横屏被控设备看得更清楚'),
               onTap: () => Navigator.pop(ctx, 'rotate'),
             ),
             ListTile(
@@ -1932,11 +1933,22 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
           children: [
             WebViewWidget(controller: _controller),
             if (_loading && _error == null)
-              const Center(
-                child: SizedBox(
-                  width: 28,
-                  height: 28,
-                  child: CircularProgressIndicator(strokeWidth: 2.5),
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox(
+                      width: 28,
+                      height: 28,
+                      child: CircularProgressIndicator(strokeWidth: 2.5),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      _bootstrapping ? '正在加载页面…' : '正在连接设备…',
+                      style: const TextStyle(
+                          fontSize: 12, color: Colors.white54),
+                    ),
+                  ],
                 ),
               ),
             if (_error != null)
@@ -1998,21 +2010,24 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
               ),
             ),
             Positioned(
-              top: 4,
-              right: 4,
-              child: Opacity(
-                opacity: 0.55,
-                child: GestureDetector(
-                  onTap: _openMenu,
-                  child: Container(
-                    width: 34,
-                    height: 34,
-                    decoration: const BoxDecoration(
-                      color: Colors.black54,
-                      shape: BoxShape.circle,
+              top: 0,
+              right: 0,
+              child: SafeArea(
+                minimum: const EdgeInsets.only(top: 4, right: 4),
+                child: Opacity(
+                  opacity: 0.75,
+                  child: GestureDetector(
+                    onTap: _openMenu,
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      decoration: const BoxDecoration(
+                        color: Colors.black54,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.menu,
+                          size: 22, color: Colors.white70),
                     ),
-                    child: const Icon(Icons.menu,
-                        size: 19, color: Colors.white70),
                   ),
                 ),
               ),
@@ -2195,7 +2210,6 @@ class _AboutPageState extends State<AboutPage> {
               leading: const Icon(Icons.code),
               title: const Text('GitHub 项目'),
               subtitle: const Text(kGithubUrl),
-              onTap: () {},
             ),
           ),
           const SizedBox(height: 12),
@@ -2660,10 +2674,10 @@ class _DeviceListPageState extends State<DeviceListPage>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.devices_other, size: 64, color: Colors.black26),
+          const Icon(Icons.devices_other, size: 64, color: Colors.white24),
           const SizedBox(height: 12),
           const Text('还没有添加被控设备',
-              style: TextStyle(fontSize: 16, color: Colors.black54)),
+              style: TextStyle(fontSize: 16, color: Colors.white54)),
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: () => _edit(null),
@@ -2681,7 +2695,6 @@ class _DeviceListPageState extends State<DeviceListPage>
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Card(
-        color: Colors.white,
         elevation: 0,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         child: ListTile(
@@ -2693,7 +2706,7 @@ class _DeviceListPageState extends State<DeviceListPage>
           leading: CircleAvatar(
             backgroundColor: online
                 ? const Color(0x1A3D7EFF)
-                : const Color(0x11000000),
+                : const Color(0x1FFFFFFF),
             child: Icon(Icons.smartphone,
                 color: online ? const Color(0xFF3D7EFF) : Colors.grey),
           ),
@@ -2746,9 +2759,7 @@ class _DeviceListPageState extends State<DeviceListPage>
   Widget build(BuildContext context) {
     final devs = widget.devices;
     return Scaffold(
-      backgroundColor: const Color(0xFFEEF1F5),
       appBar: AppBar(
-        backgroundColor: const Color(0xFFEEF1F5),
         title: const Text('可控设备', style: TextStyle(fontWeight: FontWeight.bold)),
         actions: [
           IconButton(
@@ -2823,7 +2834,7 @@ class _DeviceListPageState extends State<DeviceListPage>
                 header: const Padding(
                   padding: EdgeInsets.only(bottom: 4),
                   child: Text('点击设备进入远控；长按可拖动排序；右侧菜单可编辑 / 删除',
-                      style: TextStyle(color: Colors.black45, fontSize: 12)),
+                      style: TextStyle(color: Colors.white38, fontSize: 12)),
                 ),
                 itemCount: devs.length,
                 onReorderItem: _onReorder,
