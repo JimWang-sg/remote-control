@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
@@ -1105,6 +1106,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   Timer? _watchdog;
   Timer? _reconnectTimer;
   int _reconnectAttempts = 0;
+  Offset? _menuFrac; // 菜单键位置（0..1 相对可移动区域，null=默认右上角）
+  double _menuMoved = 0;
 
   @override
   void initState() {
@@ -1112,6 +1115,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     AndroidWebViewController.enableDebugging(kDebugMode);
     WidgetsBinding.instance.addObserver(this);
     _cfg = AppConfig.fromJson(widget.config.toJson());
+    _loadMenuPos();
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(const Color(0xFF000000))
@@ -1836,6 +1840,74 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _loadMenuPos() async {
+    final prefs = await _loadPrefs();
+    final raw = prefs['menu_pos'];
+    if (raw is String) {
+      final p = raw.split(',');
+      if (p.length == 2) {
+        final x = double.tryParse(p[0]);
+        final y = double.tryParse(p[1]);
+        if (x != null && y != null && mounted) {
+          setState(() =>
+              _menuFrac = Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+        }
+      }
+    }
+  }
+
+  Future<void> _saveMenuPos() async {
+    final f = _menuFrac;
+    if (f == null) return;
+    await _savePref('menu_pos', '${f.dx.toStringAsFixed(4)},${f.dy.toStringAsFixed(4)}');
+  }
+
+  /// 可拖动的悬浮菜单键：拖动改位置（记住），点击打开菜单
+  Widget _buildMenuButton(BuildContext context) {
+    const btn = 44.0;
+    final size = MediaQuery.of(context).size;
+    final pad = MediaQuery.of(context).padding;
+    final freeW = math.max(1.0, size.width - btn - pad.left - pad.right);
+    final freeH = math.max(1.0, size.height - btn - pad.top - pad.bottom - 30);
+    final f = _menuFrac ?? const Offset(1.0, 0.0);
+    final left = pad.left + f.dx * freeW;
+    final top = pad.top + f.dy * freeH;
+    return Positioned(
+      left: left,
+      top: top,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _openMenu,
+        onPanStart: (_) => _menuMoved = 0,
+        onPanUpdate: (d) {
+          _menuMoved += d.delta.distance;
+          setState(() {
+            final cur = _menuFrac ?? const Offset(1.0, 0.0);
+            _menuFrac = Offset(
+              (cur.dx + d.delta.dx / freeW).clamp(0.0, 1.0),
+              (cur.dy + d.delta.dy / freeH).clamp(0.0, 1.0),
+            );
+          });
+        },
+        onPanEnd: (_) {
+          if (_menuMoved > 6) _saveMenuPos();
+        },
+        child: Opacity(
+          opacity: 0.75,
+          child: Container(
+            width: btn,
+            height: btn,
+            decoration: const BoxDecoration(
+              color: Colors.black54,
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(Icons.menu, size: 22, color: Colors.white70),
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openMenu() async {
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -2095,29 +2167,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                 },
               ),
             ),
-            Positioned(
-              top: 0,
-              right: 0,
-              child: SafeArea(
-                minimum: const EdgeInsets.only(top: 4, right: 4),
-                child: Opacity(
-                  opacity: 0.75,
-                  child: GestureDetector(
-                    onTap: _openMenu,
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      decoration: const BoxDecoration(
-                        color: Colors.black54,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.menu,
-                          size: 22, color: Colors.white70),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            _buildMenuButton(context),
           ],
         ),
       ),
