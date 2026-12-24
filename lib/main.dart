@@ -2640,6 +2640,13 @@ class _DeviceListPageState extends State<DeviceListPage>
 
   Future<void> _openViewer(AppConfig first) async {
     var d = first;
+    // 进串流前实时确认设备在线；离线给明确提示，避免进去黑屏
+    final st = await _checkStateFresh(d);
+    if (!mounted) return;
+    if (st != null && st != 'device') {
+      final go = await _showOfflineDialog(d, st);
+      if (go != true || !mounted) return;
+    }
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     while (true) {
       await _touchLastUsed(d.id);
@@ -2667,6 +2674,44 @@ class _DeviceListPageState extends State<DeviceListPage>
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       _refresh();
     }
+  }
+
+  /// 进串流前实时查一次设备状态；查不到（网络异常）返回 null，不拦截
+  Future<String?> _checkStateFresh(AppConfig d) async {
+    try {
+      final states = await _queryGatewayStates(d);
+      return states[d.udid] ?? 'offline';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool?> _showOfflineDialog(AppConfig d, String st) {
+    final why = st == 'unreachable' ? '网关连不上' : 'UDID 不在线';
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('设备不在线'),
+        content: Text(
+            '${d.displayName}（${d.udid}）$why。\n'
+            '可能是 USB 已拔、WiFi adb 断开或手机重启。\n'
+            '可以改设备的 UDID，或仍然尝试连接。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          TextButton(
+              onPressed: () {
+                Navigator.pop(ctx, false);
+                _edit(d);
+              },
+              child: const Text('编辑设备')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('仍然尝试')),
+        ],
+      ),
+    );
   }
 
   Future<void> _touchLastUsed(String id) async {
